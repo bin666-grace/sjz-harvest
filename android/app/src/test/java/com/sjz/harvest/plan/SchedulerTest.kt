@@ -82,4 +82,13 @@ class SchedulerTest {
         )
         assertEquals(60L, Scheduler.nextWakeSec(statuses, FakePlan(emptyMap()), 30))
     }
+
+    @Test
+    fun `存在无计时器的 CRAFTING 部门时不按长计时部门超长休眠`() {
+        val statuses = mapOf(
+            Dept.TECH to status(Dept.TECH, DeptState.CRAFTING, 18_000),
+            Dept.WORK to status(Dept.WORK, DeptState.CRAFTING, null),
+        )
+        assertEquals(30L, Scheduler.nextWakeSec(statuses, FakePlan(emptyMap()), 30))
+    }
 }

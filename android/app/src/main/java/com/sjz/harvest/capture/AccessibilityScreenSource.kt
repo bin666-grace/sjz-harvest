@@ -10,6 +10,7 @@ import com.sjz.harvest.core.model.RectI
 import com.sjz.harvest.core.model.SjzException
 import com.sjz.harvest.service.ScreenshotFailureException
 import com.sjz.harvest.service.SjzAccessibilityService
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
@@ -43,7 +44,6 @@ class AccessibilityScreenSource(
 
     override suspend fun capture(region: RectI?): Frame = captureMutex.withLock {
         if (closed) throw SjzException.CaptureFailed("截屏源已关闭")
-        val service = serviceProvider() ?: throw SjzException.AccessibilityServiceUnavailable()
 
         val minInterval = config.minIntervalMs.coerceAtLeast(MIN_INTERVAL_MS)
         val maxAttempts = config.retries.coerceAtLeast(0) + 1
@@ -52,12 +52,15 @@ class AccessibilityScreenSource(
         var lastError: SjzException.CaptureFailed? = null
 
         while (attempt < maxAttempts) {
+            if (closed) throw SjzException.CaptureFailed("截屏源已关闭")
+            val service = serviceProvider() ?: throw SjzException.AccessibilityServiceUnavailable()
             attempt++
 
             val elapsed = SystemClock.elapsedRealtime() - lastCaptureAtMs
             if (lastCaptureAtMs > 0L && elapsed < minInterval) {
                 delay(minInterval - elapsed)
             }
+            if (closed) throw SjzException.CaptureFailed("截屏源已关闭")
 
             val raw: Bitmap = try {
                 service.captureBitmap()
@@ -79,7 +82,7 @@ class AccessibilityScreenSource(
                             TAG,
                             "截屏过于频繁，${RETRY_DELAY_MS}ms 后重试 ($attempt/$maxAttempts)",
                         )
-                        delay(RETRY_DELAY_MS)
+                        if (attempt < maxAttempts) delay(RETRY_DELAY_MS)
                     }
 
                     else -> {
@@ -93,10 +96,6 @@ class AccessibilityScreenSource(
                 continue
             }
             lastCaptureAtMs = SystemClock.elapsedRealtime()
-
-            if (cachedSize == null) {
-                cachedSize = raw.width to raw.height
-            }
 
             if (isAllBlack(raw)) {
                 blackCount++
@@ -115,12 +114,16 @@ class AccessibilityScreenSource(
 
             val processed = try {
                 transform(raw, region)
+            } catch (cancelled: CancellationException) {
+                if (!raw.isRecycled) raw.recycle()
+                throw cancelled
             } catch (e: SjzException.CaptureFailed) {
                 if (!raw.isRecycled) raw.recycle()
                 throw e
-            } catch (e: Exception) {
+            } catch (t: Throwable) {
                 if (!raw.isRecycled) raw.recycle()
-                throw SjzException.CaptureFailed("处理截图失败: ${e.message}", e)
+                if (t is Error) throw t
+                throw SjzException.CaptureFailed("处理截图失败: ${t.message}", t)
             }
             return@withLock Frame(processed, System.currentTimeMillis())
         }
@@ -169,6 +172,9 @@ class AccessibilityScreenSource(
             }
         }
 
+        // 记录旋转后、裁剪前的有效画面尺寸，避免首帧竖屏或黑屏锁死旧尺寸。
+        cachedSize = current.width to current.height
+
         if (region == null) return current
 
         val safeRegion = Geometry.clamp(region, current.width, current.height)
@@ -184,9 +190,10 @@ class AccessibilityScreenSource(
 
         val cropped = try {
             Bitmap.createBitmap(current, safeRegion.x, safeRegion.y, safeRegion.w, safeRegion.h)
-        } catch (e: Exception) {
+        } catch (t: Throwable) {
             if (!current.isRecycled) current.recycle()
-            throw SjzException.CaptureFailed("裁剪截图失败: ${e.message}", e)
+            if (t is Error) throw t
+            throw SjzException.CaptureFailed("裁剪截图失败: ${t.message}", t)
         }
         if (cropped !== current) current.recycle()
         return cropped

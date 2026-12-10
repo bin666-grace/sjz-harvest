@@ -12,6 +12,7 @@ import android.provider.Settings
 import android.view.View
 import android.widget.Toast
 import androidx.activity.result.contract.ActivityResultContracts
+import androidx.appcompat.app.AlertDialog
 import androidx.appcompat.app.AppCompatActivity
 import androidx.core.content.ContextCompat
 import androidx.lifecycle.Lifecycle
@@ -29,7 +30,9 @@ import com.sjz.harvest.service.AutomationUiState
 import com.sjz.harvest.service.SjzAccessibilityService
 import com.sjz.harvest.tools.DiagnosticItem
 import com.sjz.harvest.tools.Diagnostics
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.collect
 import kotlinx.coroutines.flow.combine
@@ -49,6 +52,8 @@ class MainActivity : AppCompatActivity() {
     private var dryRunEnabled: Boolean = false
     private var lastState: AutomationUiState = AutomationUiState()
     private var lastErrorShown: String? = null
+    private var diagnosticsJob: Job? = null
+    private var diagnosticsDialog: AlertDialog? = null
 
     private val notificationPermissionLauncher = registerForActivityResult(
         ActivityResultContracts.RequestPermission(),
@@ -70,6 +75,12 @@ class MainActivity : AppCompatActivity() {
 
         setupButtons()
         collectFlows()
+    }
+
+    override fun onDestroy() {
+        diagnosticsDialog?.dismiss()
+        diagnosticsDialog = null
+        super.onDestroy()
     }
 
     private fun setupButtons() {
@@ -494,7 +505,11 @@ class MainActivity : AppCompatActivity() {
 
         if (connected) {
             builder.setNeutralButton(R.string.main_btn_start_anyway) { _, _ ->
-                doStartAutomation()
+                if (dryRunEnabled) {
+                    showDryRunDialog()
+                } else {
+                    startAfterGuards()
+                }
             }
         }
         builder.show()
@@ -505,37 +520,46 @@ class MainActivity : AppCompatActivity() {
             .setTitle(R.string.main_stop_dialog_title)
             .setMessage(R.string.main_stop_dialog_message)
             .setPositiveButton(R.string.action_ok) { _, _ ->
-                AutomationController.stop()
+                AutomationController.stop(applicationContext)
             }
             .setNegativeButton(R.string.action_cancel, null)
             .show()
     }
 
     private fun runDiagnostics() {
+        if (diagnosticsJob?.isActive == true) return
         val progress = MaterialAlertDialogBuilder(this)
             .setTitle(R.string.main_diag_running_title)
             .setMessage(R.string.main_diag_running_message)
             .setCancelable(false)
             .create()
+        diagnosticsDialog?.dismiss()
+        diagnosticsDialog = progress
         progress.show()
 
-        lifecycleScope.launch {
-            val items = try {
-                withContext(Dispatchers.IO) {
-                    Diagnostics.run(applicationContext)
+        diagnosticsJob = lifecycleScope.launch {
+            try {
+                val items = try {
+                    withContext(Dispatchers.IO) {
+                        Diagnostics.run(applicationContext)
+                    }
+                } catch (cancelled: CancellationException) {
+                    throw cancelled
+                } catch (throwable: Throwable) {
+                    listOf(
+                        DiagnosticItem(
+                            getString(R.string.main_btn_diagnostics),
+                            false,
+                            throwable.message ?: throwable.javaClass.simpleName,
+                        ),
+                    )
                 }
-            } catch (throwable: Throwable) {
-                listOf(
-                    DiagnosticItem(
-                        getString(R.string.main_btn_diagnostics),
-                        false,
-                        throwable.message ?: throwable.javaClass.simpleName,
-                    ),
-                )
+                if (isFinishing || isDestroyed) return@launch
+                showDiagnosticsResult(items)
+            } finally {
+                if (progress.isShowing) progress.dismiss()
+                if (diagnosticsDialog === progress) diagnosticsDialog = null
             }
-            if (isFinishing || isDestroyed) return@launch
-            progress.dismiss()
-            showDiagnosticsResult(items)
         }
     }
 

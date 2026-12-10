@@ -147,6 +147,27 @@ class PlanStoreTest {
         assertTrue(thrown is IllegalStateException)
     }
 
+    @Test
+    fun `next 忽略非法负数 count 且 consume 跳过前方禁用同名条目`() {
+        val store = store(
+            Plan(
+                departments = mapOf(
+                    "work" to listOf(
+                        entry("ammo", -2, enabled = true),
+                        entry("ammo", 5, enabled = false),
+                        entry("ammo", 2, enabled = true),
+                    ),
+                ),
+            ),
+        )
+        val picked = store.next(Dept.WORK)
+        assertEquals(2, picked?.count)
+        store.consume(Dept.WORK, picked!!)
+        assertEquals(1, store.next(Dept.WORK)?.count)
+        // 禁用条目未被误修改。
+        assertEquals(5, store.snapshot().departments["work"]?.get(1)?.count)
+    }
+
     private fun serialize(plan: Plan): String =
         plan.departments.entries.joinToString(";") { (dept, entries) ->
             "$dept=" + entries.joinToString(",") { "${it.item}x${it.count}" }

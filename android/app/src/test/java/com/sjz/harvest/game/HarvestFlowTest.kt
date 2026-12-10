@@ -440,4 +440,101 @@ class HarvestFlowTest {
             crafter.collectCalls,
         )
     }
+
+    @Test
+    fun `轮巡模式下明确DONE收取失败仍进入冷却防止1秒死循环`() = runTest {
+        val observer = FakeObserver(
+            observation(
+                Page.DASHBOARD,
+                status(Dept.TECH, DeptState.DONE),
+                status(Dept.WORK, DeptState.CRAFTING, 120),
+                status(Dept.MEDICAL, DeptState.CRAFTING, 120),
+                status(Dept.ARMOR, DeptState.CRAFTING, 120),
+            ),
+        )
+        val crafter = FakeCrafter().apply { collectResult = false }
+        val flow = flow(
+            observer,
+            crafter,
+            FakePlan(),
+            safety = SafetyConfig(sweepDepartments = true),
+            timing = TimingConfig(cycleBufferSec = 30, failureBackoffSec = 300),
+        )
+
+        val first = flow.runCycle()
+        val second = flow.runCycle()
+
+        assertEquals(listOf(Dept.TECH), crafter.collectCalls)
+        // 明确 DONE 失败被冷却后，应按其他未冷却的 CRAFTING 部门（120 + 30 = 150s）唤醒，而不是 0s 或 300s。
+        assertEquals(150L, first.nextWakeSec)
+        assertTrue(second.actions.isEmpty())
+    }
+
+    @Test
+    fun `起始恢复或周期末观察切后台时中止本轮而非崩溃`() = runTest {
+        var calls = 0
+        val observer = object : Observer {
+            override suspend fun observe(): Observation {
+                calls++
+                return if (calls == 1) {
+                    observation(Page.DASHBOARD, status(Dept.TECH, DeptState.IDLE))
+                } else {
+                    throw SjzException.GameNotForeground("com.android.launcher")
+                }
+            }
+        }
+        val result = flow(observer, FakeCrafter(), FakePlan()).runCycle()
+
+        assertFalse(result.stopped)
+        assertEquals(0L, result.nextWakeSec)
+        assertTrue(result.error?.contains("游戏不在前台") == true)
+    }
+
+    @Test
+    fun `单部门抛出意外异常后会先恢复总览再继续处理下一部门`() = runTest {
+        val observer = FakeObserver(
+            observation(
+                Page.DASHBOARD,
+                status(Dept.TECH, DeptState.IDLE),
+                status(Dept.WORK, DeptState.IDLE),
+            ),
+        )
+        val plan = FakePlan(
+            mapOf(
+                Dept.TECH to listOf(PlanEntry("gun", 1)),
+                Dept.WORK to listOf(PlanEntry("ammo", 1)),
+            ),
+        )
+        val crafter = object : Crafter {
+            var recovered = 0
+            val crafted = mutableListOf<Dept>()
+            override suspend fun collect(dept: Dept): Boolean = false
+            override suspend fun craft(dept: Dept, entry: PlanEntry): CraftOutcome {
+                crafted.add(dept)
+                if (dept == Dept.TECH) {
+                    // 模拟在技术中心页内抛异常，页面停留在 DEPARTMENT。
+                    observer.current = Observation(page = Page.DEPARTMENT)
+                    throw IllegalStateException("boom")
+                }
+                return CraftOutcome.SUCCESS
+            }
+            override suspend fun recoverToDashboard(): Boolean {
+                recovered++
+                observer.current = observation(
+                    Page.DASHBOARD,
+                    status(Dept.TECH, DeptState.IDLE),
+                    status(Dept.WORK, DeptState.IDLE),
+                )
+                return true
+            }
+        }
+
+        val result = flow(observer, crafter, plan).runCycle()
+
+        assertFalse(result.stopped)
+        assertEquals(1, crafter.recovered)
+        assertEquals(listOf(Dept.TECH, Dept.WORK), crafter.crafted)
+        assertEquals(1, plan.consumeCalls.size)
+        assertEquals(Dept.WORK, plan.consumeCalls.first().first)
+    }
 }

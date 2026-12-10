@@ -44,6 +44,8 @@ class ScreenOcrSource(
     private val foregroundGuard: ForegroundGuard = ForegroundGuard.ALWAYS_OK,
     /** 总览黄色角标识别参数；null/禁用时不扫描像素。 */
     private val doneBadge: DoneBadgeProfile? = null,
+    /** profile 基准宽度，用于按分辨率缩放角标最小命中数。 */
+    private val baseWidth: Int = 1920,
 ) : ScreenOcr {
 
     override suspend fun capture(hint: String): OcrSnapshot {
@@ -73,9 +75,19 @@ class ScreenOcrSource(
             val width = bitmap.width
             val height = bitmap.height
             if (width <= 0 || height <= 0) return@runCatching emptyList()
-            val pixels = IntArray(width * height)
-            bitmap.getPixels(pixels, 0, width, 0, 0, width, height)
-            AlertBadgeDetector.detect(profile, pixels, width, height)
+            val software = if (bitmap.config == android.graphics.Bitmap.Config.HARDWARE) {
+                bitmap.copy(android.graphics.Bitmap.Config.ARGB_8888, false)
+                    ?: return@runCatching emptyList()
+            } else {
+                bitmap
+            }
+            try {
+                val pixels = IntArray(width * height)
+                software.getPixels(pixels, 0, width, 0, 0, width, height)
+                AlertBadgeDetector.detect(profile, pixels, width, height, baseWidth)
+            } finally {
+                if (software !== bitmap && !software.isRecycled) software.recycle()
+            }
         }.getOrElse { emptyList() }
     }
 }

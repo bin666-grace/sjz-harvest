@@ -65,7 +65,8 @@ class CraftingController(
             source = source,
             ocr = ocr,
             foregroundGuard = foregroundGuard,
-            doneBadge = profile.dashboard.doneBadge,
+            // CraftingController 不使用角标检测，关闭以避免每次轮询/滚动分配 13~33MB 像素数组。
+            doneBadge = null,
         ),
         input = input,
         profile = profile,
@@ -76,18 +77,35 @@ class CraftingController(
         foregroundGuard = foregroundGuard,
     )
 
+    /** 合并 catalog.aliases 与 profile.text.ocrReplacements，使物品库别名字典真正生效。 */
+    private val effectiveProfile: UiProfile = if (catalog.ocrReplacements.isEmpty()) {
+        profile
+    } else {
+        profile.copy(
+            text = profile.text.copy(
+                ocrReplacements = catalog.ocrReplacements + profile.text.ocrReplacements,
+            ),
+        )
+    }
+
     /** 预归一化的界面文字，避免在物品匹配循环里反复构造。 */
     private val uiLabelSet: Set<String> = buildList {
-        addAll(profile.craft.startButtonTexts)
-        addAll(profile.craft.fillMaterialsTexts)
-        addAll(profile.craft.buyButtonTexts)
-        addAll(profile.craft.backTexts)
-        addAll(profile.dashboard.idleKeywords)
-        addAll(profile.dashboard.craftingKeywords)
-        addAll(profile.dashboard.doneKeywords)
-        addAll(profile.dashboard.collectButtonTexts)
-        addAll(profile.dashboard.departmentLabels.values)
-    }.map { TextParser.normalize(it, profile.text) }
+        addAll(effectiveProfile.craft.startButtonTexts)
+        addAll(effectiveProfile.craft.fillMaterialsTexts)
+        addAll(effectiveProfile.craft.buyButtonTexts)
+        addAll(effectiveProfile.craft.backTexts)
+        addAll(effectiveProfile.dashboard.idleKeywords)
+        addAll(effectiveProfile.dashboard.craftingKeywords)
+        addAll(effectiveProfile.dashboard.doneKeywords)
+        addAll(effectiveProfile.dashboard.collectButtonTexts)
+        addAll(effectiveProfile.dashboard.departmentLabels.values)
+    }.map { TextParser.normalize(it, effectiveProfile.text) }
+        .filter { it.isNotEmpty() }
+        .toSet()
+
+    /** 预归一化的列表噪声词（用于物品过滤、首行判定和去噪后缀剥离）。 */
+    private val itemNoiseSet: Set<String> = effectiveProfile.text.itemNoiseWords
+        .map { TextParser.normalize(it, effectiveProfile.text) }
         .filter { it.isNotEmpty() }
         .toSet()
 
@@ -97,14 +115,14 @@ class CraftingController(
 
     override suspend fun collect(dept: Dept): Boolean {
         val snap = captureOcr("collect:${dept.key}")
-        val page = PageDetector.detect(snap.result, profile)
+        val page = PageDetector.detect(snap.result, effectiveProfile, snap.width)
         if (page == Page.UNKNOWN || page == Page.AUCTION) {
             logger.w(TAG, "收菜前页面不符: ${dept.label} page=$page，跳过")
             return false
         }
 
         val radius = statusRadius(snap.width)
-        val labels = PageDetector.findDepartmentLabels(snap.result, profile)
+        val labels = PageDetector.findDepartmentLabels(snap.result, effectiveProfile)
         val label = labels[dept]
 
         // 1. 优先在当前页面直接找「收取/领取」按钮。
@@ -125,15 +143,22 @@ class CraftingController(
             return true
         }
 
-        // 2. 固定点兜底（校准页配置）。
-        val dashboard = profile.dashboard
+        // 2. 固定点兜底（校准页配置），同样需要验证是否被仓库满拒绝。
+        val dashboard = effectiveProfile.dashboard
         val fixedPoint = dashboard.collectFixedPoint
-        if (dashboard.collectStrategy == "fixed_point" && fixedPoint != null) {
+        if (dashboard.collectStrategy == "fixed_point" && fixedPoint != null && page != Page.DASHBOARD) {
             tap(
-                Geometry.scalePoint(fixedPoint, profile, snap.width),
+                Geometry.scalePoint(fixedPoint, effectiveProfile, snap.width),
                 "固定点收取 ${dept.label}",
             )
-            delay(timing.collectWaitMs)
+            val blocked = verifyCollect(dept, timing.collectWaitMs)
+            if (blocked != null) {
+                logger.w(
+                    TAG,
+                    "固定点收取 ${dept.label} 被游戏拒绝：${blocked.text}（请先清理仓库）",
+                )
+                return false
+            }
             return true
         }
 
@@ -157,7 +182,7 @@ class CraftingController(
         delay(timing.collectWaitMs)
 
         var detail = captureOcr("collect-detail:${dept.key}")
-        var detailPage = PageDetector.detect(detail.result, profile)
+        var detailPage = PageDetector.detect(detail.result, effectiveProfile, detail.width)
         if (detailPage == Page.UNKNOWN || detailPage == Page.AUCTION) {
             logger.w(TAG, "进入 ${dept.label} 后页面不符: $detailPage")
             return false
@@ -170,14 +195,14 @@ class CraftingController(
             tap(productionEntry.rect.center, "前往生产 ${dept.label}")
             delay(timing.collectWaitMs)
             detail = captureOcr("collect-detail:${dept.key}")
-            detailPage = PageDetector.detect(detail.result, profile)
+            detailPage = PageDetector.detect(detail.result, effectiveProfile, detail.width)
             if (detailPage == Page.UNKNOWN || detailPage == Page.AUCTION) {
                 logger.w(TAG, "前往生产后页面不符: $detailPage")
                 return false
             }
         }
 
-        val detailLabels = PageDetector.findDepartmentLabels(detail.result, profile)
+        val detailLabels = PageDetector.findDepartmentLabels(detail.result, effectiveProfile)
         val detailButton = findCollectButton(
             detail,
             detailLabels[dept],
@@ -185,6 +210,21 @@ class CraftingController(
             statusRadius(detail.width),
         )
         if (detailButton == null) {
+            if (dashboard.collectStrategy == "fixed_point" && fixedPoint != null) {
+                tap(
+                    Geometry.scalePoint(fixedPoint, effectiveProfile, detail.width),
+                    "固定点收取 ${dept.label}",
+                )
+                val blocked = verifyCollect(dept, timing.collectWaitMs)
+                if (blocked != null) {
+                    logger.w(
+                        TAG,
+                        "固定点收取 ${dept.label} 被游戏拒绝：${blocked.text}（请先清理仓库）",
+                    )
+                    return false
+                }
+                return true
+            }
             logger.w(TAG, "进入 ${dept.label} 后仍未找到收取按钮")
             return false
         }
@@ -255,7 +295,7 @@ class CraftingController(
     }
 
     private fun isCollectText(text: String, keywords: List<String>): Boolean =
-        TextParser.isDone(text, keywords)
+        TextParser.isDone(text, keywords, effectiveProfile.text)
 
     /**
      * 「XX升级」页底部/右上角的「前往生产」按钮。
@@ -304,7 +344,7 @@ class CraftingController(
         }
 
         var snap = captureOcr("craft-open:${dept.key}")
-        var page = PageDetector.detect(snap.result, profile)
+        var page = PageDetector.detect(snap.result, effectiveProfile, snap.width)
 
         when (page) {
             Page.UNKNOWN, Page.AUCTION -> {
@@ -322,9 +362,10 @@ class CraftingController(
                 }
             }
             Page.DASHBOARD -> {
-                val label = PageDetector.findDepartmentLabels(snap.result, profile)[dept]
-                if (label == null) {
-                    logger.w(TAG, "总览页找不到 ${dept.label} 标题")
+                val label = PageDetector.findDepartmentLabels(snap.result, effectiveProfile)[dept]
+                val entryPoint = label?.rect?.center ?: fixedDepartmentPoint(dept, snap)
+                if (entryPoint == null) {
+                    logger.w(TAG, "总览页找不到 ${dept.label} 标题且无固定位置配置")
                     return CraftOutcome.PAGE_ERROR
                 }
                 if (safety.dryRun) {
@@ -335,7 +376,10 @@ class CraftingController(
                     )
                     return CraftOutcome.PAGE_ERROR
                 }
-                tap(label.rect.center, "进入 ${dept.label} 列表")
+                tap(
+                    entryPoint,
+                    if (label != null) "进入 ${dept.label} 列表" else "进入 ${dept.label} 列表（固定位置）",
+                )
                 // 实机中间页是「XX升级」：先等列表或「前往生产」按钮出现。
                 snap = awaitState("craft-list:${dept.key}", timing.pageTimeoutMs) {
                     isListPage(it) || findProductionEntry(it) != null
@@ -347,16 +391,25 @@ class CraftingController(
                         isListPage(it)
                     }
                 }
-                if (!isListPage(snap)) {
-                    // 实机卡片标题可能不可点，但卡片中部（“+ / 空闲中”）可点。
+                // 仅在仍停留在总览页时尝试点击卡片中部兜底，绝不在非总览页盲点总览坐标。
+                if (!isListPage(snap) &&
+                    PageDetector.detect(snap.result, effectiveProfile, snap.width) == Page.DASHBOARD
+                ) {
                     val fallback = PointI(
-                        label.rect.center.x,
-                        label.rect.center.y + (statusRadius(snap.width) * 0.5).toInt(),
+                        entryPoint.x,
+                        entryPoint.y + (statusRadius(snap.width) * 0.5).toInt(),
                     )
                     logger.w(TAG, "点击标题未进入列表，尝试点击卡片区域兜底")
                     tap(fallback, "进入 ${dept.label} 列表（卡片兜底）")
                     snap = awaitState("craft-list:${dept.key}", timing.pageTimeoutMs) {
-                        isListPage(it)
+                        isListPage(it) || findProductionEntry(it) != null
+                    }
+                    val fallbackProd = findProductionEntry(snap)
+                    if (fallbackProd != null) {
+                        tap(fallbackProd.rect.center, "前往生产 ${dept.label}")
+                        snap = awaitState("craft-list:${dept.key}", timing.pageTimeoutMs) {
+                            isListPage(it)
+                        }
                     }
                 }
                 if (!isListPage(snap)) {
@@ -369,19 +422,22 @@ class CraftingController(
 
         // 玩家把目标物品置顶后，直接点列表第一行的程序固定点。
         // 不依赖物品名 OCR，也不滚动列表；OCR 只用于点完后的右侧详情预审。
-        if (profile.itemList.firstRowSelect) {
+        if (effectiveProfile.itemList.firstRowSelect) {
             return craftFirstRow(snap, dept, entry, threshold)
         }
 
         // 扫描物品列表：最多 maxScrolls 屏，到底后返回 ITEM_NOT_FOUND。
-        val maxScrolls = minPositive(timing.maxScrolls, profile.itemList.maxScrolls)
+        val maxScrolls = minPositive(timing.maxScrolls, effectiveProfile.itemList.maxScrolls)
         // 移植自 DeltaForceSS：滚动后首行物品名与上一屏相同 → 已到底。
-        // 比整屏文字相似度更稳（列表底部常只剩一两行变化）。
-        val bottomThreshold = profile.thresholds.itemSimilarity[dept.key]
-            ?: profile.thresholds.defaultItemSimilarity
+        // 阈值不低于 90，防止 tech(71) 把相似相邻物品误判为已到底。
+        val bottomThreshold = maxOf(
+            MIN_BOTTOM_TOP_SIMILARITY,
+            effectiveProfile.thresholds.itemSimilarity[dept.key]
+                ?: effectiveProfile.thresholds.defaultItemSimilarity,
+        )
         var lastTopItem: String? = null
         for (index in 0 until maxScrolls) {
-            page = PageDetector.detect(snap.result, profile)
+            page = PageDetector.detect(snap.result, effectiveProfile, snap.width)
             if (page == Page.AUCTION || page == Page.UNKNOWN) {
                 logger.w(TAG, "扫描列表时页面异常: page=$page")
                 return CraftOutcome.PAGE_ERROR
@@ -487,13 +543,15 @@ class CraftingController(
             return CraftOutcome.PAGE_ERROR
         }
 
-        val point = normalizedPoint(profile.itemList.firstRowPoint, snap)
+        val point = normalizedPoint(effectiveProfile.itemList.firstRowPoint, snap)
         tap(point, "选择列表第一行 ${entry.item}")
         if (safety.dryRun) {
             logger.i(TAG, "[dry-run] 已模拟点击列表第一行（${point.x},${point.y}，未验证）")
             return CraftOutcome.SUCCESS
         }
 
+        // 给右侧详情面板切换留出刷新时间，避免零延迟读到点击前的旧详情。
+        delay(timing.pollIntervalMs)
         val after = awaitState("craft-panel:${dept.key}", timing.pageTimeoutMs) {
             isCraftPanel(it)
         }
@@ -535,65 +593,79 @@ class CraftingController(
         target: String,
         threshold: Int,
     ): DetailCheck {
-        val baseRegion = profile.craft.detailRegion ?: return DetailCheck.MATCH
-        val region = Geometry.scaleRect(baseRegion, profile, snap.width)
-        val targetNorm = TextParser.normalize(target, profile.text)
+        val baseRegion = effectiveProfile.craft.detailRegion ?: return DetailCheck.MATCH
+        val region = Geometry.scaleRect(baseRegion, effectiveProfile, snap.width)
+        val targetNorm = TextParser.normalize(target, effectiveProfile.text)
         if (targetNorm.isEmpty()) return DetailCheck.MATCH
 
         // 详情区最靠上的文字就是标题；下方还会有「参考价格」等行，不能取任意文字。
         val title = snap.result.elements
             .asSequence()
             .filter { region.contains(it.rect.center) }
-            .filter { TextParser.normalize(it.text, profile.text).length >= 2 }
+            .filter { TextParser.normalize(it.text, effectiveProfile.text).length >= 2 }
             .minByOrNull { it.rect.y }
             ?: return DetailCheck.UNREADABLE
 
-        val normalized = TextParser.normalize(title.text, profile.text)
-        val matched = normalized == targetNorm ||
-            (targetNorm.length >= 3 &&
-                normalized.length >= targetNorm.length &&
-                normalized.contains(targetNorm)) ||
-            TextParser.similarity(normalized, targetNorm) >= threshold
-        return if (matched) DetailCheck.MATCH else DetailCheck.MISMATCH
+        // 实机工作台详情标题常带堆叠数量后缀（如「9x39mm BP * 120」），先剥离再匹配。
+        val normalized = TextParser.normalize(stripQuantitySuffix(title.text), effectiveProfile.text)
+        val score = itemMatchScore(normalized, targetNorm, minNoiseSubstrLen = 3)
+        return if (score >= threshold) DetailCheck.MATCH else DetailCheck.MISMATCH
     }
 
     /**
      * 在 OCR 结果中找与目标物品最相似的文字。
-     * 物品行可能带「可制造」等后缀，因此包含目标名的行给 100 分。
+     * 精确匹配 100；仅附带已知列表噪声词（如「可制造」）的包含匹配给 99（严格低于精确匹配）；
+     * 带型号后缀/前缀（如 M855A1 vs M855、侧置红点 vs 红点）按相似度计算，防止误造变体。
      */
     private fun findTargetItem(snap: OcrSnapshot, target: String, threshold: Int): TextElement? {
-        val targetNorm = TextParser.normalize(target, profile.text)
+        val targetNorm = TextParser.normalize(target, effectiveProfile.text)
         if (targetNorm.isEmpty()) return null
 
-        val viewport = profile.itemList.viewport?.let {
-            Geometry.scaleRect(it, profile, snap.width)
+        val viewport = effectiveProfile.itemList.viewport?.let {
+            Geometry.scaleRect(it, effectiveProfile, snap.width)
         }
-        val noiseWords = profile.text.itemNoiseWords
-            .map { TextParser.normalize(it, profile.text) }
-            .filter { it.isNotEmpty() }
-            .toSet()
 
         var best: TextElement? = null
         var bestScore = 0
         for (element in snap.result.elements) {
-            val normalized = TextParser.normalize(element.text, profile.text)
+            val normalized = TextParser.normalize(element.text, effectiveProfile.text)
             if (normalized.length < 2) continue
-            if (normalized in noiseWords) continue
+            if (normalized in itemNoiseSet) continue
             if (normalized.all { it.isDigit() }) continue
             if (isUiLabel(normalized)) continue
             if (viewport != null && !viewport.contains(element.rect.center)) continue
 
-            val score = when {
-                normalized == targetNorm -> 100
-                targetNorm.length >= 4 && normalized.contains(targetNorm) -> 100
-                else -> TextParser.similarity(normalized, targetNorm)
-            }
+            val score = itemMatchScore(normalized, targetNorm, minNoiseSubstrLen = 4)
             if (score > bestScore) {
                 bestScore = score
                 best = element
             }
         }
         return best?.takeIf { bestScore >= threshold }
+    }
+
+    /**
+     * 物品名匹配评分：
+     * - 完全相等（含忽略 ASCII 大小写）→ 100；
+     * - 包含目标且多余部分仅为已知噪声词（如「可制造」）→ 99；
+     * - 否则按 Levenshtein 相似度（忽略大小写），避免 M855 命中 M855A1 / BT 命中 BT ST。
+     */
+    private fun itemMatchScore(
+        normalized: String,
+        targetNorm: String,
+        minNoiseSubstrLen: Int,
+    ): Int {
+        if (normalized.equals(targetNorm, ignoreCase = true)) return 100
+        if (targetNorm.length >= minNoiseSubstrLen &&
+            normalized.contains(targetNorm, ignoreCase = true)
+        ) {
+            var remainder = normalized.replace(targetNorm, "", ignoreCase = true)
+            for (noise in itemNoiseSet) {
+                if (noise.isNotEmpty()) remainder = remainder.replace(noise, "", ignoreCase = true)
+            }
+            if (remainder.isEmpty()) return 99
+        }
+        return TextParser.similarity(normalized.lowercase(), targetNorm.lowercase())
     }
 
     /** 排除按钮/部门标题等界面文字，避免把它们当作物品行。 */
@@ -665,6 +737,8 @@ class CraftingController(
     /** 点击「开始制造」并验证按钮消失；成功才返回 SUCCESS。 */
     private suspend fun startCraft(snap: OcrSnapshot): CraftOutcome {
         val start = findStartButton(snap)
+        val usedStrongStart = start != null &&
+            TextParser.normalize(start.text, effectiveProfile.text).length >= 3
         var usedFallback = false
         if (start != null) {
             tap(start.rect.center, "开始制造")
@@ -672,7 +746,7 @@ class CraftingController(
             // OCR 漏掉「开始制造」文字时，用校准页保存的兜底点。
             // 只在已经确认是制造面板时使用（调用方已通过强锚点+目标校验），
             // 并且点击后必须看到面板消失才算成功，绝不盲判成功。
-            val fallback = profile.craft.startPoint
+            val fallback = effectiveProfile.craft.startPoint
             if (fallback == null) {
                 logger.w(TAG, "制造操作区中找不到「开始制造」，且未校准兜底点")
                 back("退出无按钮的制造页面")
@@ -684,7 +758,7 @@ class CraftingController(
                 return CraftOutcome.PAGE_ERROR
             }
             usedFallback = true
-            val point = Geometry.scalePoint(fallback, profile, snap.width)
+            val point = Geometry.scalePoint(fallback, effectiveProfile, snap.width)
             logger.i(TAG, "找不到「开始制造」文字，使用校准兜底点 (${point.x},${point.y})")
             tap(point, "开始制造（校准兜底点）")
         }
@@ -697,14 +771,14 @@ class CraftingController(
         }
 
         // 验证点击真的生效：
-        // - 有按钮文字时：按钮应消失（同屏面板可能仍在）；
-        // - 用兜底点时：没有「按钮文字消失」可看，改为要求制造面板整体消失，
-        //   否则不消费计划。
+        // - 点的是「开始制造」等强按钮时：只检查强按钮消失，不退回匹配页面常驻「制造」页签；
+        // - 点的是弱按钮（「制造」）时：检查按钮消失；
+        // - 用兜底点时：要求制造面板整体消失，否则不消费计划。
         // 若 8 秒后条件仍不成立，很可能是点击未命中/材料校验失败。
-        fun started(snapshot: OcrSnapshot): Boolean = if (usedFallback) {
-            !isCraftPanel(snapshot)
-        } else {
-            findStartButton(snapshot) == null
+        fun started(snapshot: OcrSnapshot): Boolean = when {
+            usedFallback -> !isCraftPanel(snapshot)
+            usedStrongStart -> findStrongStartButton(snapshot) == null
+            else -> findStartButton(snapshot) == null
         }
 
         var after = captureOcr("craft-start-verify")
@@ -746,11 +820,11 @@ class CraftingController(
         delay(timing.auctionWaitMs)
 
         val snap = captureOcr("fill-after-tap")
-        val page = PageDetector.detect(snap.result, profile)
+        val page = PageDetector.detect(snap.result, effectiveProfile, snap.width)
 
-        // 情况 1：直接进入交易行，复用已实现的价格校验/买入流程。
+        // 情况 1：直接进入交易行，直接走交易行价格校验/买入（绝不调用外层 buyMaterials 避免跳过限价或重复购买）。
         if (page == Page.AUCTION) {
-            if (!buyMaterials(snap)) {
+            if (!buyOnAuctionPage(snap)) {
                 logger.w(TAG, "补料购买失败（交易行）")
                 return CraftOutcome.BUY_FAILED
             }
@@ -769,7 +843,7 @@ class CraftingController(
             delay(timing.pollIntervalMs)
             return CraftOutcome.MISSING_MATERIALS
         }
-        val maxPrice = profile.auction.maxUnitPrice
+        val maxPrice = effectiveProfile.auction.maxUnitPrice
         if (maxPrice > 0 && price > maxPrice) {
             logger.w(TAG, "补齐价格 $price 超过上限 $maxPrice，放弃购买")
             back("价格超限，退出补齐")
@@ -788,7 +862,7 @@ class CraftingController(
         if (!isCraftPanel(snap)) {
             logger.w(
                 TAG,
-                "补料后未回到制造面板（page=${PageDetector.detect(snap.result, profile)}）",
+                "补料后未回到制造面板（page=${PageDetector.detect(snap.result, effectiveProfile, snap.width)}）",
             )
             return CraftOutcome.MISSING_MATERIALS
         }
@@ -799,12 +873,31 @@ class CraftingController(
         return startCraft(snap)
     }
 
-    /** 全页找第一个可解析的价格（补料确认页不一定有 auction.priceRegion）。 */
-    private fun findAnyPrice(snap: OcrSnapshot): Int? =
-        snap.result.elements
+    /**
+     * 全页找可解析的价格（补料确认页不一定有 auction.priceRegion）。
+     * 排除包含型号字母（如 M855）或数量单位（如 120发）的文本及物品详情区噪声，
+     * 避免把型号/数量误认为价格绕过 maxUnitPrice。
+     */
+    private fun findAnyPrice(snap: OcrSnapshot): Int? {
+        val detail = effectiveProfile.craft.detailRegion?.let {
+            Geometry.scaleRect(it, effectiveProfile, snap.width)
+        }
+        return snap.result.elements
             .asSequence()
-            .mapNotNull { element -> TextParser.parsePrice(element.text, profile.auction) }
+            .filter { element -> detail == null || !detail.contains(element.rect.center) }
+            .mapNotNull { element -> parseSafePrice(element.text) }
             .firstOrNull()
+    }
+
+    /** 仅接受纯价格/货币样式文本，拒绝型号（M855）与数量（120发/个/级）误解析。 */
+    private fun parseSafePrice(text: String): Int? {
+        if (text.isBlank()) return null
+        // 若包含拉丁字母（如 M855/LV/BP/mm）或常见数量/时间单位，绝不当作价格。
+        if (text.any { it in 'A'..'Z' || it in 'a'..'z' }) return null
+        if (text.contains(':') || text.contains('：')) return null
+        if (PRICE_DISALLOWED_UNITS.any { text.contains(it) }) return null
+        return TextParser.parsePrice(text, effectiveProfile.auction)
+    }
 
     /**
      * 补料确认按钮；排除「一键补齐」本身，防止价格恰好在场时
@@ -814,70 +907,85 @@ class CraftingController(
         snap: OcrSnapshot,
         fillButton: TextElement,
     ): TextElement? {
-        val fillTexts = profile.craft.fillMaterialsTexts
-            .map { TextParser.normalize(it, profile.text) }
+        val fillTexts = effectiveProfile.craft.fillMaterialsTexts
+            .map { TextParser.normalize(it, effectiveProfile.text) }
             .filter { it.isNotEmpty() }
             .toSet()
         return PageDetector.findText(
             snap.result,
-            profile.craft.fillConfirmTexts,
-            profile,
+            effectiveProfile.craft.fillConfirmTexts,
+            effectiveProfile,
             threshold = 90,
         )?.takeIf { element ->
-            val normalized = TextParser.normalize(element.text, profile.text)
+            val normalized = TextParser.normalize(element.text, effectiveProfile.text)
             normalized !in fillTexts && element.rect.center != fillButton.rect.center
         }
     }
 
-    /** 自动购买材料（仅在 safety.autoBuyMaterials=true 时调用）。 */
+    /** 自动购买材料（仅在 safety.autoBuyMaterials=true 且当前位于制造弹窗时调用）。 */
     private suspend fun buyMaterials(initial: OcrSnapshot): Boolean {
         var snap = initial
-        val attempts = profile.craft.maxBuyAttempts.coerceAtLeast(1)
+        val attempts = effectiveProfile.craft.maxBuyAttempts.coerceAtLeast(1)
         repeat(attempts) {
             val buy = findBuyButton(snap) ?: return true
             tap(buy.rect.center, "购买缺失材料")
             delay(timing.auctionWaitMs)
 
-            var auction = captureOcr("auction")
-            if (PageDetector.detect(auction.result, profile) != Page.AUCTION) {
+            val auction = captureOcr("auction")
+            if (PageDetector.detect(auction.result, effectiveProfile, auction.width) != Page.AUCTION) {
                 logger.w(TAG, "点击购买后未进入交易行")
                 return false
             }
-            val price = findPrice(auction)
-            if (price == null) {
-                logger.w(TAG, "交易行未识别到价格")
+            if (!buyOnAuctionPage(auction)) {
                 return false
             }
-            val maxPrice = profile.auction.maxUnitPrice
-            if (maxPrice > 0 && price > maxPrice) {
-                logger.w(TAG, "交易行价格 $price 超过上限 $maxPrice，放弃购买")
-                back("价格超限，返回制造弹窗")
-                delay(timing.pollIntervalMs)
-                return false
-            }
-            val auctionBuy = PageDetector.findText(
-                auction.result,
-                profile.auction.buyButtonTexts,
-                profile,
-                threshold = 85,
-            )
-            if (auctionBuy == null) {
-                logger.w(TAG, "交易行找不到买入按钮")
-                return false
-            }
-            tap(auctionBuy.rect.center, "交易行买入")
-            delay(timing.auctionWaitMs)
-            back("交易行返回制造弹窗")
-            delay(timing.pollIntervalMs)
 
-            auction = captureOcr("craft-dialog-after-buy")
-            if (!isStrongCraftDialog(auction)) {
+            val after = captureOcr("craft-dialog-after-buy")
+            if (!isStrongCraftDialog(after)) {
                 logger.w(TAG, "交易行返回后不在制造弹窗")
                 return false
             }
-            snap = auction
+            snap = after
         }
         return findBuyButton(snap) == null
+    }
+
+    /**
+     * 已位于交易行页面时的单次安全买入：校验价格与上限 → 点击买入 → 返回上一页。
+     * 任意校验失败都会主动 back() 退出交易行，避免滞留在拍卖页。
+     */
+    private suspend fun buyOnAuctionPage(auction: OcrSnapshot): Boolean {
+        val price = findPrice(auction)
+        if (price == null) {
+            logger.w(TAG, "交易行未识别到价格，退出交易行")
+            back("未识别价格，退出交易行")
+            delay(timing.pollIntervalMs)
+            return false
+        }
+        val maxPrice = effectiveProfile.auction.maxUnitPrice
+        if (maxPrice > 0 && price > maxPrice) {
+            logger.w(TAG, "交易行价格 $price 超过上限 $maxPrice，放弃购买")
+            back("价格超限，返回制造弹窗")
+            delay(timing.pollIntervalMs)
+            return false
+        }
+        val auctionBuy = PageDetector.findText(
+            auction.result,
+            effectiveProfile.auction.buyButtonTexts,
+            effectiveProfile,
+            threshold = 85,
+        )
+        if (auctionBuy == null) {
+            logger.w(TAG, "交易行找不到买入按钮，退出交易行")
+            back("找不到买入按钮，退出交易行")
+            delay(timing.pollIntervalMs)
+            return false
+        }
+        tap(auctionBuy.rect.center, "交易行买入（价格 $price）")
+        delay(timing.auctionWaitMs)
+        back("交易行返回制造弹窗")
+        delay(timing.pollIntervalMs)
+        return true
     }
 
     private fun findBuyButton(snap: OcrSnapshot): TextElement? =
@@ -907,52 +1015,60 @@ class CraftingController(
      * detailRegion=null 时跳过校验（兼容没有独立详情栏的 UI）。
      */
     private fun panelShowsTarget(snap: OcrSnapshot, target: String, threshold: Int): Boolean {
-        val baseRegion = profile.craft.detailRegion ?: return true
-        val region = Geometry.scaleRect(baseRegion, profile, snap.width)
-        val targetNorm = TextParser.normalize(target, profile.text)
+        val baseRegion = effectiveProfile.craft.detailRegion ?: return true
+        val region = Geometry.scaleRect(baseRegion, effectiveProfile, snap.width)
+        val targetNorm = TextParser.normalize(target, effectiveProfile.text)
         if (targetNorm.isEmpty()) return false
         return snap.result.elements.any { element ->
             if (!region.contains(element.rect.center)) {
                 false
             } else {
-                val normalized = TextParser.normalize(element.text, profile.text)
-                when {
-                    normalized == targetNorm -> true
-                    targetNorm.length >= 3 &&
-                        normalized.length >= targetNorm.length &&
-                        normalized.contains(targetNorm) -> true
-                    else -> TextParser.similarity(normalized, targetNorm) >= threshold
-                }
+                val normalized = TextParser.normalize(
+                    stripQuantitySuffix(element.text),
+                    effectiveProfile.text,
+                )
+                itemMatchScore(normalized, targetNorm, minNoiseSubstrLen = 3) >= threshold
             }
         }
+    }
+
+    private fun findStrongStartButton(snap: OcrSnapshot): TextElement? {
+        val strongTargets = effectiveProfile.craft.startButtonTexts
+            .map { TextParser.normalize(it, effectiveProfile.text) }
+            .filter { it.length >= 3 }
+        if (strongTargets.isEmpty()) return null
+        return PageDetector.findText(snap.result, strongTargets, effectiveProfile, threshold = 80)
     }
 
     /**
      * 「开始制造」优先；泛化的「制造」只接受完全相等，避免匹配到「可制造」。
      */
     private fun findStartButton(snap: OcrSnapshot): TextElement? {
-        val normalizedStarts = profile.craft.startButtonTexts
-            .associateBy { TextParser.normalize(it, profile.text) }
-        val strongTargets = normalizedStarts.keys.filter { it.length >= 3 }
-        if (strongTargets.isNotEmpty()) {
-            PageDetector.findText(snap.result, strongTargets, profile, threshold = 80)
-                ?.let { return it }
-        }
-        val weakTargets = normalizedStarts.keys.filter { it.length in 1..2 }.toSet()
+        findStrongStartButton(snap)?.let { return it }
+        val weakTargets = effectiveProfile.craft.startButtonTexts
+            .map { TextParser.normalize(it, effectiveProfile.text) }
+            .filter { it.length in 1..2 }
+            .toSet()
         if (weakTargets.isEmpty()) return null
         return snap.result.elements.firstOrNull { element ->
-            TextParser.normalize(element.text, profile.text) in weakTargets
+            TextParser.normalize(element.text, effectiveProfile.text) in weakTargets
         }
     }
 
     private fun findPrice(snap: OcrSnapshot): Int? {
-        val region = profile.auction.priceRegion?.let {
-            Geometry.scaleRect(it, profile, snap.width)
+        val region = effectiveProfile.auction.priceRegion?.let {
+            Geometry.scaleRect(it, effectiveProfile, snap.width)
         }
         return snap.result.elements
             .asSequence()
             .filter { element -> region == null || region.contains(element.rect.center) }
-            .mapNotNull { element -> TextParser.parsePrice(element.text, profile.auction) }
+            .mapNotNull { element ->
+                if (region != null) {
+                    TextParser.parsePrice(element.text, effectiveProfile.auction)
+                } else {
+                    parseSafePrice(element.text)
+                }
+            }
             .firstOrNull()
     }
 
@@ -965,8 +1081,8 @@ class CraftingController(
         // 只有弹窗/部门页才按返回。盲目 back 可能直接退出游戏。
         // 先截一屏；之后复用每次动作后的截图判断，避免同一页面重复 OCR。
         var snap = captureOcr("recover")
-        var page = PageDetector.detect(snap.result, profile)
-        repeat(2) { attempt ->
+        var page = PageDetector.detect(snap.result, effectiveProfile, snap.width)
+        for (attempt in 0 until MAX_RECOVER_STEPS) {
             if (page == Page.DASHBOARD) {
                 logger.i(TAG, "已在特勤处总览")
                 return true
@@ -976,53 +1092,41 @@ class CraftingController(
             if (lobbyEntry != null && page != Page.CRAFT_DIALOG) {
                 logger.i(
                     TAG,
-                    "检测到游戏主界面，点击底部「${profile.dashboard.lobbyEntryText}」" +
+                    "检测到游戏主界面，点击底部「${effectiveProfile.dashboard.lobbyEntryText}」" +
                         " (${lobbyEntry.x},${lobbyEntry.y}) 进入特勤处",
                 )
                 tap(lobbyEntry, "进入特勤处")
                 delay(timing.collectWaitMs)
                 snap = captureOcr("recover-lobby")
-                page = PageDetector.detect(snap.result, profile)
+                page = PageDetector.detect(snap.result, effectiveProfile, snap.width)
                 if (page == Page.DASHBOARD) return true
                 logger.w(
                     TAG,
-                    "点击主界面「${profile.dashboard.lobbyEntryText}」后仍未到总览: $page",
+                    "点击主界面「${effectiveProfile.dashboard.lobbyEntryText}」后仍未到总览: $page",
                 )
                 return false
             }
 
-            val labels = PageDetector.findDepartmentLabels(snap.result, profile)
-            val backPoint = profile.dashboard.departmentBackPoint
-            if (page == Page.DEPARTMENT && backPoint != null) {
-                // 部门页/生产页（实机「前往生产」后的左列表+右详情）不响应
-                // 安卓返回键，必须点页面内左上角的返回箭头。生产页需连点两次：
-                // 生产页 → 部门升级页 → 特勤处总览。每次点击后重新判页，
-                // 两次仍未回到总览就停止，不继续盲点。
-                //
-                // 不能要求先识别到部门标题：实机 OCR 会把「工作台」识成
-                // 「人H作台」之类，标题缺失时仍必须能退回，否则整轮中断。
+            val labels = PageDetector.findDepartmentLabels(snap.result, effectiveProfile)
+            val backPoint = effectiveProfile.dashboard.departmentBackPoint
+            // 生产页（左列表 + 右详情）可能因「开始制造/所需材料」被判为 CRAFT_DIALOG，
+            // 同样不响应安卓返回键，必须点左上角页面内返回箭头：生产页 → 升级页 → 总览。
+            val isDepartmentOrProduction = page == Page.DEPARTMENT ||
+                isListPage(snap) ||
+                findProductionEntry(snap) != null
+            if (isDepartmentOrProduction && backPoint != null) {
                 val point = PointI(
                     (backPoint.x * snap.width).toInt(),
                     (backPoint.y * snap.height).toInt(),
                 )
-                logger.i(TAG, "部门页使用页面内返回箭头 (${point.x},${point.y})")
+                logger.i(TAG, "部门/生产页使用页面内返回箭头 (${point.x},${point.y})")
                 tap(point, "页面内返回箭头（第 ${attempt + 1} 次）")
-            } else if (page == Page.DEPARTMENT) {
+            } else if (isDepartmentOrProduction) {
                 // 显式关闭页面内返回点：保持旧行为（安卓返回键）。
                 back("恢复总览（第 ${attempt + 1} 次）")
             } else if (labels.isEmpty() && page != Page.CRAFT_DIALOG && page != Page.AUCTION) {
-                // 既不是可识别的游戏页面（无部门标题、不是弹窗/交易行），
-                // 也没有识别出主界面导航：先尝试关闭奖励/确认弹窗；
-                // 找不到可安全点击的按钮就停止，避免直接退出游戏。
-                // 只接受与按钮文字完全相等的元素，避免把包含「取消/确定」
-                // 的说明文字当成按钮点掉。
-                val dismissTexts = profile.craft.backTexts
-                    .map { TextParser.normalize(it, profile.text) }
-                    .filter { it.isNotEmpty() }
-                    .toSet()
-                val dismiss = snap.result.elements.firstOrNull { element ->
-                    TextParser.normalize(element.text, profile.text) in dismissTexts
-                }
+                // 优先点击安全确认/关闭按钮（确定/确认/关闭），避免在制造后确认框上误点「取消」。
+                val dismiss = findSafeDismissButton(snap)
                 if (dismiss == null) {
                     logger.w(TAG, "无法确认当前页面（$page），停止恢复，不盲目按返回")
                     return false
@@ -1031,21 +1135,43 @@ class CraftingController(
                 tap(dismiss.rect.center, "关闭弹窗 ${dismiss.text}")
                 delay(timing.collectWaitMs)
                 snap = captureOcr("recover-dismiss")
-                page = PageDetector.detect(snap.result, profile)
+                page = PageDetector.detect(snap.result, effectiveProfile, snap.width)
                 if (page == Page.DASHBOARD) return true
-                return false
+                // 关掉弹窗后下面可能还是部门/生产页，继续下一轮循环退回总览。
+                continue
             } else {
                 back("恢复总览（第 ${attempt + 1} 次）")
             }
             delay(timing.collectWaitMs)
             snap = captureOcr("recover")
-            page = PageDetector.detect(snap.result, profile)
+            page = PageDetector.detect(snap.result, effectiveProfile, snap.width)
             if (page == Page.DASHBOARD) {
                 logger.i(TAG, "已恢复特勤处总览")
                 return true
             }
         }
         return false
+    }
+
+    /**
+     * 弹窗关闭按钮查找：优先匹配「确定/确认/关闭」，其次才匹配「取消/返回」；
+     * 只接受归一化后完全相等的按钮文字。
+     */
+    private fun findSafeDismissButton(snap: OcrSnapshot): TextElement? {
+        val allDismiss = effectiveProfile.craft.backTexts
+            .map { TextParser.normalize(it, effectiveProfile.text) }
+            .filter { it.isNotEmpty() }
+            .toSet()
+        if (allDismiss.isEmpty()) return null
+        val preferred = allDismiss.filter { it in SAFE_DISMISS_PRIORITY }.toSet()
+        if (preferred.isNotEmpty()) {
+            snap.result.elements.firstOrNull { element ->
+                TextParser.normalize(element.text, effectiveProfile.text) in preferred
+            }?.let { return it }
+        }
+        return snap.result.elements.firstOrNull { element ->
+            TextParser.normalize(element.text, effectiveProfile.text) in allDismiss
+        }
     }
 
     /**
@@ -1111,7 +1237,10 @@ class CraftingController(
      * 在标题旁时才判 DASHBOARD，那更可能是真正的总览卡片。
      */
     private fun isListPage(snap: OcrSnapshot): Boolean {
-        val page = PageDetector.detect(snap.result, profile)
+        // 「XX升级」中间页带有「前往生产」按钮，不是生产列表页；
+        // 必须拒绝它，防止点击「前往生产」后零延迟误命中旧页。
+        if (findProductionEntry(snap) != null) return false
+        val page = PageDetector.detect(snap.result, effectiveProfile, snap.width)
         return when {
             // 总览也是「左卡片 + 右面板」，绝不能当成物品列表。
             page == Page.DASHBOARD -> false
@@ -1133,12 +1262,13 @@ class CraftingController(
      * 且被大块遮罩覆盖。阈值取 3，避免把筛选栏/单个标题当成列表。
      */
     private fun hasItemRows(snap: OcrSnapshot): Boolean {
-        val viewport = profile.itemList.viewport
-            ?.let { Geometry.scaleRect(it, profile, snap.width) }
+        val viewport = effectiveProfile.itemList.viewport
+            ?.let { Geometry.scaleRect(it, effectiveProfile, snap.width) }
             ?: return false
         val rows = snap.result.elements.count { element ->
-            val normalized = TextParser.normalize(element.text, profile.text)
+            val normalized = TextParser.normalize(element.text, effectiveProfile.text)
             normalized.length >= 2 &&
+                normalized !in itemNoiseSet &&
                 !normalized.all { it.isDigit() } &&
                 !isUiLabel(normalized) &&
                 viewport.contains(element.rect.center)
@@ -1208,20 +1338,36 @@ class CraftingController(
 
     private suspend fun swipeUp(snap: OcrSnapshot, reason: String) {
         foregroundGuard.ensureGameForeground()
-        val scale = Geometry.widthFactor(profile, snap.width)
-        val baseFrom = profile.itemList.scrollFrom
-        val baseTo = profile.itemList.scrollTo
-        val from = if (baseFrom != null) {
-            Geometry.scalePoint(baseFrom, profile, snap.width)
+        val scale = Geometry.widthFactor(effectiveProfile, snap.width)
+        val baseFrom = effectiveProfile.itemList.scrollFrom
+        val baseTo = effectiveProfile.itemList.scrollTo
+        // 未配置固定滚动点时，默认在左侧 itemList.viewport 中心滑动，
+        // 避免滑在屏幕中线（右侧详情面板）导致列表不动。
+        val defaultVp = effectiveProfile.itemList.viewport?.let {
+            Geometry.resolveRect(it, effectiveProfile, snap.width, snap.height)
+        }?.takeIf { !it.isEmpty() }
+        val defaultX = defaultVp?.center?.x ?: (snap.width * 0.5).toInt()
+        val defaultFromY = if (defaultVp != null) {
+            defaultVp.y + (defaultVp.h * 0.75).toInt()
         } else {
-            PointI((snap.width * 0.5).toInt(), (snap.height * 0.75).toInt())
+            (snap.height * 0.75).toInt()
+        }
+        val defaultToY = if (defaultVp != null) {
+            defaultVp.y + (defaultVp.h * 0.30).toInt()
+        } else {
+            (snap.height * 0.30).toInt()
+        }
+        val from = if (baseFrom != null) {
+            Geometry.scalePoint(baseFrom, effectiveProfile, snap.width)
+        } else {
+            PointI(defaultX, defaultFromY)
         }
         val to = if (baseTo != null) {
-            Geometry.scalePoint(baseTo, profile, snap.width)
+            Geometry.scalePoint(baseTo, effectiveProfile, snap.width)
         } else {
-            PointI((snap.width * 0.5).toInt(), (snap.height * 0.30).toInt())
+            PointI(defaultX, defaultToY)
         }
-        val duration = profile.itemList.scrollDurationMs
+        val duration = effectiveProfile.itemList.scrollDurationMs
         if (safety.dryRun) {
             logger.i(TAG, "[dry-run] swipe (${from.x},${from.y})->(${to.x},${to.y}) $reason")
             return
@@ -1251,22 +1397,23 @@ class CraftingController(
         return (profile.dashboard.statusSearchRadiusPx * scale).toInt().coerceAtLeast(1)
     }
 
-    /** 列表视口内最靠上的一行物品文字（归一化后）；没有时返回 null。 */
+    /** 列表视口内最靠上的一行物品文字（归一化后，排除噪声词）；没有时返回 null。 */
     private fun topItemText(snap: OcrSnapshot): String? {
-        val viewport = profile.itemList.viewport
-            ?.let { Geometry.scaleRect(it, profile, snap.width) }
+        val viewport = effectiveProfile.itemList.viewport
+            ?.let { Geometry.scaleRect(it, effectiveProfile, snap.width) }
             ?: return null
         return snap.result.elements
             .asSequence()
             .filter { viewport.contains(it.rect.center) }
             .filter { element ->
-                val normalized = TextParser.normalize(element.text, profile.text)
+                val normalized = TextParser.normalize(element.text, effectiveProfile.text)
                 normalized.length >= 2 &&
+                    normalized !in itemNoiseSet &&
                     !normalized.all { it.isDigit() } &&
                     !isUiLabel(normalized)
             }
             .minByOrNull { it.rect.y }
-            ?.let { TextParser.normalize(it.text, profile.text) }
+            ?.let { TextParser.normalize(it.text, effectiveProfile.text) }
     }
 
     private fun textKey(snap: OcrSnapshot): String =
@@ -1275,6 +1422,10 @@ class CraftingController(
             .joinToString(separator = "|") {
                 TextParser.normalize(it.text, profile.text)
             }
+
+    /** 剥离详情区标题末尾的堆叠数量后缀（如「9x39mm BP * 120」→「9x39mm BP」）。 */
+    private fun stripQuantitySuffix(text: String): String =
+        text.replace(DETAIL_QUANTITY_SUFFIX, "").trim()
 
     private fun minPositive(vararg values: Int): Int =
         values.filter { it > 0 }.minOrNull() ?: 1
@@ -1287,7 +1438,22 @@ class CraftingController(
         /** 左列表至少几行文字才认为「已经进入部门物品列表」。 */
         private const val MIN_LIST_ROWS = 3
 
+        /** 首行不变判到底的最低相似度阈值，避免 tech(71) 误判相似物品为已到底。 */
+        private const val MIN_BOTTOM_TOP_SIMILARITY = 90
+
+        /** 恢复总览最多步数（关闭弹窗 → 退出生产页 → 退出升级页 → 总览）。 */
+        private const val MAX_RECOVER_STEPS = 3
+
         /** 收取后多久截图检查拒绝 toast；toast 寿命很短，不能等满 collectWaitMs。 */
         private const val COLLECT_VERIFY_DELAY_MS = 500L
+
+        /** 弹窗安全关闭按钮优先级（先确认/关闭，避免误点取消）。 */
+        private val SAFE_DISMISS_PRIORITY = setOf("确定", "确认", "关闭")
+
+        /** 价格解析排除的非价格单位关键字。 */
+        private val PRICE_DISALLOWED_UNITS = listOf("发", "个", "级", "层", "次", "秒", "分", "时")
+
+        /** 详情区标题末尾堆叠数量后缀（如「* 120」「× 60」）。 */
+        private val DETAIL_QUANTITY_SUFFIX = Regex("\\s*[*×xX]\\s*\\d+\\s*$")
     }
 }

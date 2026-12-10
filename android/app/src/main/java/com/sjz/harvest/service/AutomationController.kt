@@ -100,8 +100,9 @@ object AutomationController {
 
     @Synchronized
     fun start(context: Context) {
-        if (job?.isActive == true) {
-            LogBus.w(TAG, "自动化已在运行，忽略重复 start")
+        val existing = job
+        if (existing != null && !existing.isCompleted) {
+            LogBus.w(TAG, "自动化仍在运行或停止清理中，忽略重复 start")
             return
         }
         val ctx = context.applicationContext
@@ -155,13 +156,13 @@ object AutomationController {
     }
 
     @Synchronized
-    fun stop() {
-        val ctx = appContext
-        val running = job?.isActive == true
-        if (!running) {
+    fun stop(context: Context? = null) {
+        val ctx = appContext ?: context?.applicationContext
+        val current = job
+        if (current == null || current.isCompleted) {
             userStopped = false
             pausedFlow.value = false
-            publish(ctx) {
+            _state.updateAndGet {
                 it.copy(
                     running = false,
                     paused = false,
@@ -169,12 +170,18 @@ object AutomationController {
                     message = "",
                     error = null,
                     nextWakeAtMs = null,
+                    logs = LogBus.lines.value.takeLast(UI_LOG_LINES),
                 )
             }
             if (ctx != null) {
-                NotificationHelper.cancel(ctx)
-                AutomationForegroundService.stop(ctx)
+                AutomationForegroundService.stop(ctx, removeNotification = true)
             }
+            return
+        }
+
+        // 已处于 Cancelling 清理阶段：不重置状态也不允许重复 start，等待 finally 收尾。
+        if (!current.isActive) {
+            userStopped = true
             return
         }
 
@@ -191,7 +198,7 @@ object AutomationController {
         }
         LogBus.i(TAG, "用户请求停止")
         // cancel 后所有挂起点立即抛出 CancellationException，不会再发出新的点击。
-        job?.cancel()
+        current.cancel()
     }
 
     // ------------------------------------------------------------------
@@ -199,6 +206,7 @@ object AutomationController {
     // ------------------------------------------------------------------
 
     private suspend fun runSession(context: Context) {
+        val currentJob = currentCoroutineContext()[Job]
         var terminal = false
         var source: AccessibilityScreenSource? = null
         var input: InputController? = null
@@ -252,6 +260,11 @@ object AutomationController {
                     screenSize = screenSize,
                     logger = LogBus,
                     requiredPackage = appConfig.gamePackage,
+                    screenSizeProvider = {
+                        screenSource.screenSize().let { size ->
+                            if (size.first > 0 && size.second > 0) size else displaySize(context)
+                        }
+                    },
                 )
             }
             input = inputController
@@ -482,30 +495,36 @@ object AutomationController {
             } catch (t: Throwable) {
                 LogBus.w(TAG, "关闭截屏源失败: ${t.message}")
             }
-            // 与 start/pause/resume/stop 使用同一把对象锁，避免「停止中」覆盖最终状态。
+            // 与 start/pause/resume/stop 使用同一把对象锁，并校验 currentJob 归属，避免旧会话清理覆盖新会话。
             synchronized(this) {
-                pausedFlow.value = false
-                if (!terminal || userStopped) {
-                    val finalMessage = if (userStopped) "用户停止" else _state.value.message
-                    publish(context) {
-                        it.copy(
-                            running = false,
-                            paused = false,
-                            phase = "已停止",
-                            message = finalMessage,
-                            error = if (userStopped) null else it.error,
-                            nextWakeAtMs = null,
-                        )
-                    }
-                }
-                if (userStopped) {
-                    NotificationHelper.cancel(context)
+                if (job !== currentJob) {
+                    LogBus.w(TAG, "跳过非当前会话的清理收尾")
                 } else {
-                    NotificationHelper.update(context, _state.value)
+                    pausedFlow.value = false
+                    if (!terminal || userStopped) {
+                        val finalMessage = if (userStopped) "用户停止" else _state.value.message
+                        val next = _state.updateAndGet {
+                            it.copy(
+                                running = false,
+                                paused = false,
+                                phase = "已停止",
+                                message = finalMessage,
+                                error = if (userStopped) null else it.error,
+                                nextWakeAtMs = null,
+                                logs = LogBus.lines.value.takeLast(UI_LOG_LINES),
+                            )
+                        }
+                        if (!userStopped) {
+                            NotificationHelper.update(context, next)
+                        }
+                    } else {
+                        NotificationHelper.update(context, _state.value)
+                    }
+                    // 用户主动停止时由前台服务 STOP_FOREGROUND_REMOVE 彻底移除通知；
+                    // 异常/到达上限停止时 DETACH 保留最终错误通知。
+                    AutomationForegroundService.stop(context, removeNotification = userStopped)
+                    job = null
                 }
-                // DETACH 保留最终状态通知；已在上面决定是否 cancel。
-                AutomationForegroundService.stop(context)
-                job = null
             }
             LogBus.i(TAG, "自动化会话结束")
         }
@@ -535,8 +554,16 @@ object AutomationController {
         while (remaining > 0L) {
             currentCoroutineContext().ensureActive()
             if (pausedFlow.value) {
-                // 暂停期间不消耗剩余等待时间；恢复后继续倒计时。
+                // 暂停期间不消耗剩余等待时间；恢复后重新计算下次检查时间与状态。
                 awaitResume(context)
+                val updatedWakeAt = System.currentTimeMillis() + remaining
+                publish(context) {
+                    it.copy(
+                        paused = false,
+                        phase = "等待下一轮",
+                        nextWakeAtMs = updatedWakeAt,
+                    )
+                }
                 continue
             }
             val step = minOf(remaining, FOREGROUND_POLL_MS)
@@ -552,10 +579,10 @@ object AutomationController {
     ) {
         val gamePackage = appConfig.gamePackage
         var deadline = SystemClock.elapsedRealtime() + waitMs
-        // 包名可读性差时单独给一个短窗口，不能沿用整轮等待时间，
+        // 包名可读性差时单独给一个短窗口，不能沿用整轮等待时间（如 10 分钟），
         // 也不能像旧实现那样直接放行。
         var nullDeadline = SystemClock.elapsedRealtime() +
-            maxOf(waitMs, FOREGROUND_NULL_RETRY_MS)
+            minOf(waitMs, FOREGROUND_NULL_RETRY_MS)
         var waitingNotified = false
 
         while (true) {

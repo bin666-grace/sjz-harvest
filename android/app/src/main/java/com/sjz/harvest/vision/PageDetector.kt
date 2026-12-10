@@ -2,6 +2,7 @@ package com.sjz.harvest.vision
 
 import com.sjz.harvest.core.config.UiProfile
 import com.sjz.harvest.core.model.Dept
+import com.sjz.harvest.core.model.Geometry
 import com.sjz.harvest.core.model.OcrResult
 import com.sjz.harvest.core.model.Page
 import com.sjz.harvest.core.model.PointI
@@ -34,7 +35,11 @@ object PageDetector {
     // 页面判定
     // ---------------------------------------------------------------------
 
-    fun detect(ocr: OcrResult, profile: UiProfile): Page {
+    fun detect(
+        ocr: OcrResult,
+        profile: UiProfile,
+        screenWidth: Int = profile.baseWidth,
+    ): Page {
         if (ocr.elements.isEmpty()) return Page.UNKNOWN
 
         if (hasCraftDialogAnchor(ocr, profile)) return Page.CRAFT_DIALOG
@@ -48,7 +53,7 @@ object PageDetector {
 
         val labels = findDepartmentLabels(ocr, profile)
         if (labels.size >= 2) return Page.DASHBOARD
-        if (labels.size == 1 && hasStatusNearLabel(ocr, labels.values.first(), profile)) {
+        if (labels.size == 1 && hasStatusNearLabel(ocr, labels.values.first(), profile, screenWidth)) {
             return Page.DASHBOARD
         }
 
@@ -60,21 +65,26 @@ object PageDetector {
 
     /**
      * 单个部门标题不足以判总览（详情页也有标题），
-     * 但标题旁出现空闲/计时器/完成文字时，基本可以确认是总览卡片。
+     * 但标题旁出现空闲/制造中/计时器/完成文字时，基本可以确认是总览卡片。
      */
     private fun hasStatusNearLabel(
         ocr: OcrResult,
         label: TextElement,
         profile: UiProfile,
+        screenWidth: Int,
     ): Boolean {
         val dashboard = profile.dashboard
+        val scaledRadius = (dashboard.statusSearchRadiusPx * Geometry.widthFactor(profile, screenWidth))
+            .toInt()
+            .coerceAtLeast(1)
         return findNearby(
             ocr,
             label,
-            dashboard.statusSearchRadiusPx,
+            scaledRadius,
         ) { element ->
-            TextParser.isIdle(element.text, dashboard.idleKeywords) ||
-                TextParser.isDone(element.text, dashboard.doneKeywords) ||
+            TextParser.isIdle(element.text, dashboard.idleKeywords, profile.text) ||
+                TextParser.isDone(element.text, dashboard.doneKeywords, profile.text) ||
+                TextParser.containsAny(element.text, dashboard.craftingKeywords, profile.text) ||
                 TextParser.parseTimer(element.text, profile.text) != null
         }.isNotEmpty()
     }
@@ -107,13 +117,25 @@ object PageDetector {
         ) {
             return true
         }
-        // 材料锚点（默认「材料 / 所需材料」）。要求近似精确，避免列表里普通文字误判。
-        return findText(
-            ocr,
-            profile.craft.materialAnchorTexts,
-            profile,
-            MATERIAL_ANCHOR_SCORE,
-        ) != null
+        // 材料锚点（默认「材料 / 所需材料」）：
+        // 长度 >= 3 的具体锚点允许模糊/包含匹配；2 字短锚点（如「材料」）要求精确相等，
+        // 防止交易行/升级页里的「建筑材料」「升级材料」「材料不足」误判成制造弹窗。
+        val longAnchors = profile.craft.materialAnchorTexts.filter {
+            TextParser.normalize(it, profile.text).length >= 3
+        }
+        if (longAnchors.isNotEmpty() &&
+            findText(ocr, longAnchors, profile, MATERIAL_ANCHOR_SCORE) != null
+        ) {
+            return true
+        }
+        val shortAnchors = profile.craft.materialAnchorTexts
+            .map { TextParser.normalize(it, profile.text) }
+            .filter { it.length in 1..2 }
+            .toSet()
+        if (shortAnchors.isEmpty()) return false
+        return ocr.elements.any { element ->
+            TextParser.normalize(element.text, profile.text) in shortAnchors
+        }
     }
 
     // ---------------------------------------------------------------------

@@ -148,4 +148,20 @@ class ObserverImplTest {
 
         assertTrue(logger.lines.any { it.startsWith("OCR[0/") && it.contains("技术中心") })
     }
+
+    @Test
+    fun `非总览页即使带有部门标题也不解析部门状态`() = runTest {
+        val ocr = OneShotScreenOcr(
+            snap(
+                el("技术中心", 250, 180),
+                el("开始制造", 900, 900),
+                el("07:00:00", 250, 240),
+            ),
+        )
+
+        val observation = ObserverImpl(ocr, UiProfile(), RecordingLogger()).observe()
+
+        assertEquals(Page.CRAFT_DIALOG, observation.page)
+        assertTrue(observation.statuses.values.all { it.state == DeptState.UNKNOWN })
+    }
 }

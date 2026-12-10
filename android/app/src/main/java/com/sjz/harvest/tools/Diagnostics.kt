@@ -13,6 +13,7 @@ import com.sjz.harvest.core.model.Geometry
 import com.sjz.harvest.input.InputFactory
 import com.sjz.harvest.service.SjzAccessibilityService
 import com.sjz.harvest.vision.MlKitOcrEngine
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.delay
 import kotlin.math.max
 import kotlin.math.min
@@ -40,7 +41,7 @@ object Diagnostics {
         val items = mutableListOf<DiagnosticItem>()
 
         // 1. app_config
-        val configResult = runCatching { ServiceLocator.appConfig() }
+        val configResult = runSuspendCatching { ServiceLocator.appConfig() }
         val config = configResult.getOrNull()
         configResult.fold(
             onSuccess = { loaded ->
@@ -105,7 +106,7 @@ object Diagnostics {
             )
             null
         } else {
-            runCatching { connectedService.captureBitmap() }.fold(
+            runSuspendCatching { connectedService.captureBitmap() }.fold(
                 onSuccess = { bitmap ->
                     // 采样失败时不阻塞其余自检项（1/1 视为无法判断，不误报全黑）。
                     val (nonBlack, total) = runCatching { sampleNonBlack(bitmap) }
@@ -146,111 +147,118 @@ object Diagnostics {
             )
         }
 
-        // 5. OCR
-        if (screenshot == null) {
-            items += DiagnosticItem(
-                app.getString(R.string.diag_ocr),
-                false,
-                app.getString(R.string.diag_ocr_empty),
-            )
-        } else {
-            val engine = MlKitOcrEngine(LogBus, retries = 1)
-            val softwareCopy = copyToSoftware(screenshot)
-            try {
-                val ocrBitmap = softwareCopy ?: screenshot
-                val result = engine.recognize(ocrBitmap, "diagnostics")
-                if (result.elements.isEmpty()) {
-                    items += DiagnosticItem(
-                        app.getString(R.string.diag_ocr),
-                        false,
-                        app.getString(R.string.diag_ocr_empty),
-                    )
-                } else {
-                    val preview = result.elements
-                        .take(3)
-                        .joinToString(" / ") { it.text }
-                        .take(80)
-                    items += DiagnosticItem(
-                        app.getString(R.string.diag_ocr),
-                        true,
-                        app.getString(
-                            R.string.diag_ocr_ok_fmt,
-                            result.elements.size,
-                            preview,
-                        ),
-                    )
-                }
-            } catch (throwable: Throwable) {
+        // 5. OCR（无论成功、异常还是取消，都在 finally 回收截图，防止 10MB+ 位图泄漏）
+        try {
+            if (screenshot == null) {
                 items += DiagnosticItem(
                     app.getString(R.string.diag_ocr),
                     false,
-                    app.getString(R.string.diag_ocr_failed_fmt, describe(throwable)),
+                    app.getString(R.string.diag_detail_no_service),
                 )
-            } finally {
-                runCatching { engine.close() }
-                softwareCopy?.let { runCatching { it.recycle() } }
+            } else {
+                val engine = MlKitOcrEngine(LogBus, retries = 1)
+                val softwareCopy = copyToSoftware(screenshot)
+                try {
+                    val ocrBitmap = softwareCopy ?: screenshot
+                    val result = engine.recognize(ocrBitmap, "diagnostics")
+                    if (result.elements.isEmpty()) {
+                        items += DiagnosticItem(
+                            app.getString(R.string.diag_ocr),
+                            false,
+                            app.getString(R.string.diag_ocr_empty),
+                        )
+                    } else {
+                        val preview = result.elements
+                            .take(3)
+                            .joinToString(" / ") { it.text }
+                            .take(80)
+                        items += DiagnosticItem(
+                            app.getString(R.string.diag_ocr),
+                            true,
+                            app.getString(
+                                R.string.diag_ocr_ok_fmt,
+                                result.elements.size,
+                                preview,
+                            ),
+                        )
+                    }
+                } catch (cancelled: CancellationException) {
+                    throw cancelled
+                } catch (throwable: Throwable) {
+                    items += DiagnosticItem(
+                        app.getString(R.string.diag_ocr),
+                        false,
+                        app.getString(R.string.diag_ocr_failed_fmt, describe(throwable)),
+                    )
+                } finally {
+                    runCatching { engine.close() }
+                    softwareCopy?.let { runCatching { it.recycle() } }
+                }
             }
+        } finally {
+            screenshot?.let { runCatching { it.recycle() } }
         }
 
-        // OCR 完成后释放本次截图（调用方拥有所有权）。
-        screenshot?.let { runCatching { it.recycle() } }
-
         // 6. 输入后端（root / accessibility / dry_run）
+        // root 与 dry_run 不依赖无障碍服务，即使无障碍未连接也应如实探测。
         val inputConfig = config?.input ?: InputConfig()
-        if (connectedService == null) {
-            for (backend in INPUT_BACKENDS) {
+        val fallbackMetrics = app.resources.displayMetrics
+        val screenSize = runCatching { connectedService?.screenSize() }
+            .getOrNull()
+            ?.takeIf { it.first > 0 && it.second > 0 }
+            ?: (fallbackMetrics.widthPixels to fallbackMetrics.heightPixels)
+                .takeIf { it.first > 0 && it.second > 0 }
+            ?: (1920 to 1080)
+        for (backend in INPUT_BACKENDS) {
+            val name = app.getString(R.string.diag_input_name_fmt, backend)
+            if (backend == "accessibility" && connectedService == null) {
                 items += DiagnosticItem(
-                    app.getString(R.string.diag_input_name_fmt, backend),
+                    name,
                     false,
                     app.getString(R.string.diag_detail_no_service_input),
                 )
+                continue
             }
-        } else {
-            val screenSize = runCatching { connectedService.screenSize() }
-                .getOrDefault(1920 to 1080)
-            for (backend in INPUT_BACKENDS) {
-                val name = app.getString(R.string.diag_input_name_fmt, backend)
-                runCatching {
-                    InputFactory.create(
-                        app,
-                        inputConfig.copy(backend = backend),
-                        connectedService,
-                        screenSize,
-                        LogBus,
-                    )
-                }.fold(
-                    onSuccess = { input ->
-                        val available = runCatching { input.isAvailable() }
-                            .getOrDefault(false)
-                        val backendName = runCatching { input.backendName() }
-                            .getOrDefault(backend)
-                        items += DiagnosticItem(
-                            name,
-                            available,
-                            app.getString(
-                                if (available) {
-                                    R.string.diag_input_ok_fmt
-                                } else {
-                                    R.string.diag_input_unavailable_fmt
-                                },
-                                backendName,
-                            ),
-                        )
-                        runCatching { input.close() }
-                        Unit
-                    },
-                    onFailure = { throwable ->
-                        items += DiagnosticItem(
-                            name,
-                            false,
-                            app.getString(
-                                R.string.diag_input_failed_fmt,
-                                describe(throwable),
-                            ),
-                        )
-                    },
+            runSuspendCatching {
+                InputFactory.create(
+                    app,
+                    inputConfig.copy(backend = backend),
+                    connectedService,
+                    screenSize,
+                    LogBus,
                 )
-            }
+            }.fold(
+                onSuccess = { input ->
+                    val available = runCatching { input.isAvailable() }
+                        .getOrDefault(false)
+                    val backendName = runCatching { input.backendName() }
+                        .getOrDefault(backend)
+                    items += DiagnosticItem(
+                        name,
+                        available,
+                        app.getString(
+                            if (available) {
+                                R.string.diag_input_ok_fmt
+                            } else {
+                                R.string.diag_input_unavailable_fmt
+                            },
+                            backendName,
+                        ),
+                    )
+                    runCatching { input.close() }
+                    Unit
+                },
+                onFailure = { throwable ->
+                    items += DiagnosticItem(
+                        name,
+                        false,
+                        app.getString(
+                            R.string.diag_input_failed_fmt,
+                            describe(throwable),
+                        ),
+                    )
+                },
+            )
         }
 
         // 7. 前台包名
@@ -286,7 +294,7 @@ object Diagnostics {
         items += foregroundItem
 
         // 8. profile
-        val profileResult = runCatching { ServiceLocator.profile() }
+        val profileResult = runSuspendCatching { ServiceLocator.profile() }
         val profile = profileResult.getOrNull()
         profileResult.fold(
             onSuccess = { loaded ->
@@ -311,7 +319,7 @@ object Diagnostics {
         )
 
         // 9. catalog
-        val catalogResult = runCatching { ServiceLocator.catalogIndex() }
+        val catalogResult = runSuspendCatching { ServiceLocator.catalogIndex() }
         catalogResult.fold(
             onSuccess = { index ->
                 val count = Dept.entries.sumOf { index.entries(it).size }
@@ -335,7 +343,7 @@ object Diagnostics {
         )
 
         // 10. plan
-        val planResult = runCatching { ServiceLocator.loadPlan() }
+        val planResult = runSuspendCatching { ServiceLocator.loadPlan() }
         planResult.fold(
             onSuccess = { plan ->
                 val count = plan.departments.values.sumOf { it.size }
@@ -407,6 +415,14 @@ object Diagnostics {
     }
 
     private val INPUT_BACKENDS = listOf("root", "accessibility", "dry_run")
+
+    private suspend inline fun <T> runSuspendCatching(block: suspend () -> T): Result<T> = try {
+        Result.success(block())
+    } catch (cancelled: CancellationException) {
+        throw cancelled
+    } catch (throwable: Throwable) {
+        Result.failure(throwable)
+    }
 
     private fun describe(throwable: Throwable): String =
         throwable.message?.takeIf { it.isNotBlank() } ?: throwable.javaClass.simpleName

@@ -23,9 +23,9 @@ object TextParser {
     private val DEFAULT_IDLE_KEYWORDS = listOf("空闲中", "空闲")
     private val DEFAULT_DONE_KEYWORDS = listOf("收取", "领取", "已完成", "完成")
 
-    private const val FALLBACK_TIMER_REGEX = "(\\d{1,3}):(\\d{2}):(\\d{2})"
-    private const val FALLBACK_SHORT_TIMER_REGEX = "(\\d{1,3}):(\\d{2})"
-    private const val FALLBACK_PRICE_REGEX = "\\d[\\d,]{2,}"
+    private const val FALLBACK_TIMER_REGEX = "(?<!\\d)(\\d{1,3}):(\\d{2}):(\\d{2})(?!\\d)"
+    private const val FALLBACK_SHORT_TIMER_REGEX = "(?<!\\d)(\\d{1,3}):(\\d{2})(?!\\d)"
+    private const val FALLBACK_PRICE_REGEX = "(?:\\d{1,3}(?:,\\d{3})+|\\d{3,})"
 
     // ---------------------------------------------------------------------
     // 计时器 / 价格
@@ -39,7 +39,7 @@ object TextParser {
      */
     fun parseTimer(text: String, profile: TextProfile): Int? {
         if (text.isBlank()) return null
-        val canonical = canonicalizeDigits(text)
+        val canonical = canonicalizeTimer(text)
 
         parseLongTimer(canonical, profile.timerRegex)?.let { return it }
         parseLongTimer(canonical, FALLBACK_TIMER_REGEX)?.let { return it }
@@ -49,53 +49,93 @@ object TextParser {
     }
 
     private fun parseLongTimer(text: String, regex: String): Int? {
-        val match = safeRegex(regex)?.find(text) ?: return null
-        if (match.groupValues.size < 4) return null
-        val h = match.groupValues[1].toIntOrNull() ?: return null
-        val m = match.groupValues[2].toIntOrNull() ?: return null
-        val s = match.groupValues[3].toIntOrNull() ?: return null
-        return h * 3600 + m * 60 + s
+        val compiled = safeRegex(regex) ?: return null
+        for (match in compiled.findAll(text)) {
+            if (!hasDigitBoundaries(text, match.range)) continue
+            if (match.groupValues.size < 4) continue
+            val h = match.groupValues[1].toIntOrNull() ?: continue
+            val m = match.groupValues[2].toIntOrNull() ?: continue
+            val s = match.groupValues[3].toIntOrNull() ?: continue
+            if (h < 0 || m !in 0..59 || s !in 0..59) continue
+            return h * 3600 + m * 60 + s
+        }
+        return null
     }
 
     private fun parseShortTimer(text: String, regex: String): Int? {
-        val match = safeRegex(regex)?.find(text) ?: return null
-        if (match.groupValues.size < 3) return null
-        val m = match.groupValues[1].toIntOrNull() ?: return null
-        val s = match.groupValues[2].toIntOrNull() ?: return null
-        return m * 60 + s
+        val compiled = safeRegex(regex) ?: return null
+        for (match in compiled.findAll(text)) {
+            if (!hasDigitBoundaries(text, match.range)) continue
+            if (match.groupValues.size < 3) continue
+            val m = match.groupValues[1].toIntOrNull() ?: continue
+            val s = match.groupValues[2].toIntOrNull() ?: continue
+            if (m < 0 || s !in 0..59) continue
+            return m * 60 + s
+        }
+        return null
+    }
+
+    private fun hasDigitBoundaries(text: String, range: IntRange): Boolean {
+        val before = range.first - 1
+        val after = range.last + 1
+        if (before >= 0 && text[before].isDigit()) return false
+        if (after < text.length && text[after].isDigit()) return false
+        return true
     }
 
     /**
-     * 解析价格：取匹配到的最长「数字+逗号」串，去掉逗号后转 Int。
-     * 超过 Int 范围或没有匹配时返回 null。
+     * 解析价格：先归一化全角数字和中文逗号，再取匹配到的最长合法整数串。
+     * 拒绝尾逗号/连续逗号与溢出 Int 的数字串，防止误截断绕过限价。
      */
     fun parsePrice(text: String, profile: AuctionProfile): Int? {
         if (text.isBlank()) return null
+        val canonical = canonicalizeDigits(text)
         val regex = safeRegex(profile.priceRegex) ?: safeRegex(FALLBACK_PRICE_REGEX) ?: return null
-        return regex.findAll(text)
+        return regex.findAll(canonical)
             .map { it.value }
-            .filter { raw -> raw.any { it.isDigit() } }
-            .maxByOrNull { raw -> raw.count { it.isDigit() } }
-            ?.let { raw -> raw.filter { it.isDigit() }.toIntOrNull() }
+            .filter { raw ->
+                raw.isNotEmpty() &&
+                    !raw.startsWith(',') &&
+                    !raw.endsWith(',') &&
+                    !raw.contains(",,")
+            }
+            .mapNotNull { raw ->
+                val digits = raw.filter { it.isDigit() }
+                if (digits.isEmpty()) return@mapNotNull null
+                val value = digits.toIntOrNull() ?: return@mapNotNull null
+                digits.length to value
+            }
+            .maxByOrNull { (digitCount, _) -> digitCount }
+            ?.second
     }
 
     // ---------------------------------------------------------------------
     // 状态关键词
     // ---------------------------------------------------------------------
 
-    fun isIdle(text: String, keywords: List<String> = DEFAULT_IDLE_KEYWORDS): Boolean =
-        containsAny(text, keywords)
+    fun isIdle(
+        text: String,
+        keywords: List<String> = DEFAULT_IDLE_KEYWORDS,
+        profile: TextProfile = TextProfile(),
+    ): Boolean = containsAny(text, keywords, profile)
 
-    fun isDone(text: String, keywords: List<String> = DEFAULT_DONE_KEYWORDS): Boolean =
-        containsAny(text, keywords)
+    fun isDone(
+        text: String,
+        keywords: List<String> = DEFAULT_DONE_KEYWORDS,
+        profile: TextProfile = TextProfile(),
+    ): Boolean = containsAny(text, keywords, profile)
 
     /** 归一化后判断 text 是否包含任一关键词。 */
-    fun containsAny(text: String, keywords: List<String>): Boolean {
+    fun containsAny(
+        text: String,
+        keywords: List<String>,
+        profile: TextProfile = TextProfile(),
+    ): Boolean {
         if (text.isBlank()) return false
-        val normalized = normalize(text)
+        val normalized = normalize(text, profile)
         if (normalized.isEmpty()) return false
         return keywords.any { keyword ->
-            val k = normalize(keyword)
+            val k = normalize(keyword, profile)
             k.isNotEmpty() && normalized.contains(k)
         }
     }
@@ -105,26 +145,32 @@ object TextParser {
     // ---------------------------------------------------------------------
 
     /**
-     * 归一化文本：NFKC → 去空白与标点 → 应用 OCR 错字替换。
+     * 归一化文本：NFKC → OCR 错字替换 → 去空白与标点。
      *
      * 注意：不改变大小写，避免 `BP`/`Bp` 这类弹药型号被错误合并；
      * 模板与识别文本会做同样的归一化，所以空白/标点差异不会影响匹配。
      */
     fun normalize(text: String, profile: TextProfile = TextProfile()): String {
         if (text.isEmpty()) return ""
-        val nfkc = try {
+        var replaced = try {
             Normalizer.normalize(text, Normalizer.Form.NFKC)
         } catch (_: Exception) {
             text
         }
-        val builder = StringBuilder(nfkc.length)
-        for (ch in nfkc) {
+        for ((from, to) in profile.ocrReplacements) {
+            if (from.isNotEmpty()) replaced = replaced.replace(from, to)
+        }
+        val builder = StringBuilder(replaced.length)
+        for (ch in replaced) {
             // isLetterOrDigit 对中文也为 true；标点/空白全部丢弃。
             if (ch.isLetterOrDigit()) builder.append(ch)
         }
         var result = builder.toString()
+        // 再应用一次针对去空白后的替换（兼容多字错词被空格拆开的场景）。
         for ((from, to) in profile.ocrReplacements) {
-            if (from.isNotEmpty()) result = result.replace(from, to)
+            if (from.isNotEmpty() && result.contains(from)) {
+                result = result.replace(from, to)
+            }
         }
         return result
     }
@@ -143,13 +189,18 @@ object TextParser {
      * 在候选项中找到与 text 最相似的一项。
      * 归一化后比较；分数低于 threshold 时返回 null。
      */
-    fun bestMatch(text: String, candidates: List<String>, threshold: Int): Match? {
+    fun bestMatch(
+        text: String,
+        candidates: List<String>,
+        threshold: Int,
+        profile: TextProfile = TextProfile(),
+    ): Match? {
         if (candidates.isEmpty()) return null
-        val target = normalize(text)
+        val target = normalize(text, profile)
         if (target.isEmpty()) return null
         var best: Match? = null
         for (candidate in candidates) {
-            val normalized = normalize(candidate)
+            val normalized = normalize(candidate, profile)
             if (normalized.isEmpty()) continue
             val score = when {
                 normalized == target -> 100
@@ -195,10 +246,16 @@ object TextParser {
     // 内部工具
     // ---------------------------------------------------------------------
 
+    private fun canonicalizeTimer(text: String): String {
+        val digits = canonicalizeDigits(text)
+        // 容忍 OCR 在冒号两侧插入空格，如 "07 : 00 : 01" -> "07:00:01"。
+        return digits.replace(TIMER_COLON_SPACES, ":")
+    }
+
     private fun canonicalizeDigits(text: String): String {
         var needsRewrite = false
         for (ch in text) {
-            if (ch in '０'..'９' || ch == '：') {
+            if (ch in '０'..'９' || ch == '：' || ch == '，') {
                 needsRewrite = true
                 break
             }
@@ -209,11 +266,14 @@ object TextParser {
                 when (ch) {
                     in '０'..'９' -> append('0' + (ch - '０'))
                     '：' -> append(':')
+                    '，' -> append(',')
                     else -> append(ch)
                 }
             }
         }
     }
+
+    private val TIMER_COLON_SPACES = Regex("\\s*:\\s*")
 
     private fun safeRegex(pattern: String): Regex? =
         try {

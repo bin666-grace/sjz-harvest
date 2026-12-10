@@ -19,13 +19,14 @@ import kotlin.math.abs
  */
 object AlertBadgeDetector {
 
-    private const val BASE_WIDTH = 1920f
+    private const val DEFAULT_BASE_WIDTH = 1920
 
     fun detect(
         profile: DoneBadgeProfile,
         pixels: IntArray,
         width: Int,
         height: Int,
+        baseWidth: Int = DEFAULT_BASE_WIDTH,
     ): List<PointI> {
         if (!profile.enabled) return emptyList()
         if (width <= 0 || height <= 0) return emptyList()
@@ -34,10 +35,14 @@ object AlertBadgeDetector {
         }
 
         val step = profile.sampleStepPx.coerceAtLeast(1)
-        val scale = width / BASE_WIDTH
+        val scale = width.toFloat() / baseWidth.coerceAtLeast(1).toFloat()
         val maxClusterSize = (profile.maxClusterSizePx * scale)
             .toInt()
             .coerceAtLeast(step * 4)
+        // 采样步长固定时，命中点数随分辨率面积 (scale²) 缩放，避免 1280p 漏检或 4K 误报噪点。
+        val minSampleHits = (profile.minSampleHits * scale * scale)
+            .toInt()
+            .coerceAtLeast(4)
 
         val hits = HashSet<Int>()
         var y = 0
@@ -92,7 +97,7 @@ object AlertBadgeDetector {
 
             val clusterWidth = maxX - minX + step
             val clusterHeight = maxY - minY + step
-            if (count < profile.minSampleHits) continue
+            if (count < minSampleHits) continue
             if (clusterWidth > maxClusterSize || clusterHeight > maxClusterSize) continue
 
             centers.add(PointI((minX + maxX) / 2, (minY + maxY) / 2))

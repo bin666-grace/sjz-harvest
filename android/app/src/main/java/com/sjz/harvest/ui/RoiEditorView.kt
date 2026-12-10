@@ -125,8 +125,10 @@ class RoiEditorView @JvmOverloads constructor(
         setExisting(null, null)
     }
 
+    private var rectBeforeDrag: RectI? = null
+
     private fun updateImageGeometry() {
-        val bmp = bitmap ?: return
+        val bmp = bitmap?.takeIf { !it.isRecycled } ?: return
         val vw = (width - paddingLeft - paddingRight).toFloat()
         val vh = (height - paddingTop - paddingBottom).toFloat()
         if (vw <= 0f || vh <= 0f) return
@@ -138,9 +140,9 @@ class RoiEditorView @JvmOverloads constructor(
         imageRect.set(left, top, left + drawW, top + drawH)
     }
 
-    /** 控件坐标 -> 原图像素 -> 基准坐标。 */
+    /** 控件坐标 -> 原图像素 -> 基准坐标（与 Geometry.widthFactor 严格互逆）。 */
     private fun viewToBase(x: Float, y: Float): PointI? {
-        val bmp = bitmap ?: return null
+        val bmp = bitmap?.takeIf { !it.isRecycled } ?: return null
         if (imageScale <= 0f || imageRect.isEmpty) return null
         if (x < imageRect.left || x > imageRect.right || y < imageRect.top || y > imageRect.bottom) {
             return null
@@ -150,15 +152,17 @@ class RoiEditorView @JvmOverloads constructor(
         val imageY = ((y - imageRect.top) / imageScale)
             .coerceIn(0f, bmp.height.toFloat())
         val factor = baseWidth.toFloat() / bmp.width.toFloat()
+        // 按宽度等比反算时，16:10/4:3 屏的底部 baseY 会超过 baseHeight，不能硬截断到 baseHeight。
+        val maxBaseY = (bmp.height * factor).roundToInt().coerceAtLeast(1)
         return PointI(
             (imageX * factor).roundToInt().coerceIn(0, baseWidth),
-            (imageY * factor).roundToInt().coerceIn(0, baseHeight),
+            (imageY * factor).roundToInt().coerceIn(0, maxBaseY),
         )
     }
 
     /** 基准坐标 -> 控件坐标。 */
     private fun baseToView(basePoint: PointI): PointF? {
-        val bmp = bitmap ?: return null
+        val bmp = bitmap?.takeIf { !it.isRecycled } ?: return null
         if (imageScale <= 0f || imageRect.isEmpty) return null
         val factor = bmp.width.toFloat() / baseWidth.toFloat()
         val imageX = basePoint.x * factor
@@ -173,7 +177,7 @@ class RoiEditorView @JvmOverloads constructor(
         super.onDraw(canvas)
         canvas.drawColor(context.getColor(R.color.sjz_editor_background))
 
-        val bmp = bitmap
+        val bmp = bitmap?.takeIf { !it.isRecycled }
         if (bmp == null) {
             canvas.drawText(
                 context.getString(R.string.calibration_editor_placeholder),
@@ -188,11 +192,15 @@ class RoiEditorView @JvmOverloads constructor(
         if (imageRect.isEmpty) return
         canvas.drawBitmap(bmp, null, imageRect, bitmapPaint)
 
+        // 裁剪在截屏区域内绘制选框/点，避免超宽屏上旧基准矩形画出图片边界。
+        canvas.save()
+        canvas.clipRect(imageRect)
         if (mode == Mode.RECT) {
             rect?.let { drawRectSelection(canvas, it) }
         } else {
             point?.let { drawPointSelection(canvas, it) }
         }
+        canvas.restore()
 
         val label = currentLabel()
         if (label != null) {
@@ -236,7 +244,7 @@ class RoiEditorView @JvmOverloads constructor(
     }
 
     override fun onTouchEvent(event: MotionEvent): Boolean {
-        if (bitmap == null) return false
+        if (bitmap == null || bitmap?.isRecycled == true) return false
         updateImageGeometry()
         if (imageRect.isEmpty) return false
 
@@ -249,6 +257,7 @@ class RoiEditorView @JvmOverloads constructor(
                 if (!downInImage) return false
 
                 if (mode == Mode.RECT) {
+                    rectBeforeDrag = rect
                     dragStartBase = viewToBase(event.x, event.y)
                     draggingRect = dragStartBase != null
                     rect = dragStartBase?.let { RectI(it.x, it.y, 1, 1) }
@@ -300,10 +309,12 @@ class RoiEditorView @JvmOverloads constructor(
                         point = null
                         notifySelection()
                     } else {
-                        rect = null
+                        rect = rectBeforeDrag
+                        notifySelection()
                     }
                     draggingRect = false
                     dragStartBase = null
+                    rectBeforeDrag = null
                 }
                 invalidate()
                 performClick()
@@ -312,8 +323,14 @@ class RoiEditorView @JvmOverloads constructor(
             }
 
             MotionEvent.ACTION_CANCEL -> {
+                if (draggingRect) {
+                    rect = rectBeforeDrag
+                    notifySelection()
+                    invalidate()
+                }
                 draggingRect = false
                 dragStartBase = null
+                rectBeforeDrag = null
                 downInImage = false
                 return true
             }

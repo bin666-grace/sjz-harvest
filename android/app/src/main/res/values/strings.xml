@@ -96,8 +96,10 @@
     <string name="plan_running_hint">自动化正在运行，修改将在下次启动时生效</string>
     <string name="plan_btn_add">添加物品</string>
     <string name="plan_add_title_fmt">添加物品 · %1$s</string>
-    <string name="plan_add_search_hint">搜索物品名或分类</string>
-    <string name="plan_add_empty">没有匹配的物品</string>
+    <string name="plan_add_search_hint">搜索物品名或分类（也可直接输入自定义名）</string>
+    <string name="plan_add_empty">没有匹配的物品，可点左下角「按输入名称添加」</string>
+    <string name="plan_add_custom">按输入名称添加</string>
+    <string name="plan_add_custom_empty">请先在输入框填写物品名称</string>
     <string name="plan_add_catalog_missing">物品库未加载，无法添加</string>
     <string name="plan_add_duplicate">该物品已在计划中</string>
     <string name="plan_department_empty">该部门物品库为空</string>

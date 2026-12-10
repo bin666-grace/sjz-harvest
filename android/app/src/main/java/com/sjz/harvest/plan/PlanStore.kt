@@ -55,14 +55,21 @@ class PlanStore(
     }
 
     override fun next(dept: Dept): PlanEntry? = synchronized(lock) {
-        departments[dept]?.firstOrNull { it.enabled && it.count != 0 }
+        departments[dept]?.firstOrNull { isActionableEntry(it) }
     }
 
     override fun consume(dept: Dept, entry: PlanEntry) = synchronized(lock) {
         val entries = departments[dept] ?: return@synchronized
-        val index = entries.indexOfFirst { it.item == entry.item }
+        // 优先匹配与 next() 选中的同一条有效计划，避免前方禁用/已耗尽同名条目被误操作。
+        val index = entries.indexOfFirst { isActionableEntry(it) && it == entry }
+            .takeIf { it >= 0 }
+            ?: entries.indexOfFirst {
+                isActionableEntry(it) &&
+                    it.item == entry.item &&
+                    (entry.category == null || it.category == entry.category)
+            }
         if (index < 0) {
-            logger.w(TAG, "consume 未找到计划条目: ${dept.key}/${entry.item}")
+            logger.w(TAG, "consume 未找到有效计划条目: ${dept.key}/${entry.item}")
             return@synchronized
         }
         val current = entries[index]
@@ -79,6 +86,9 @@ class PlanStore(
             }
         }
     }
+
+    private fun isActionableEntry(entry: PlanEntry): Boolean =
+        entry.enabled && (entry.count == -1 || entry.count > 0)
 
     override fun add(dept: Dept, entry: PlanEntry) {
         synchronized(lock) {
@@ -112,13 +122,14 @@ class PlanStore(
      * 写同一文件；保存的是调用时刻的快照。
      */
     override suspend fun persist() {
-        val snap: Plan
-        val countAtSnapshot: Long
-        synchronized(lock) {
-            snap = snapshot()
-            countAtSnapshot = mutationCount
-        }
+        // 先获取写锁再采样快照，避免旧快照晚于新快照落盘覆盖更新后的计划。
         persistMutex.withLock {
+            val snap: Plan
+            val countAtSnapshot: Long
+            synchronized(lock) {
+                snap = snapshot()
+                countAtSnapshot = mutationCount
+            }
             try {
                 save(snap)
                 logger.d(TAG, "plan 已持久化（mutation=$countAtSnapshot）")

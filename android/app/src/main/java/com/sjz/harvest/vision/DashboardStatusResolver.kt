@@ -45,31 +45,25 @@ object DashboardStatusResolver {
         val labels = PageDetector.findDepartmentLabels(ocr, profile)
         val anchors = inferAnchors(labels, profile, screenWidth, screenHeight)
         val radiusPx = statusRadius(profile, screenWidth)
+        val headerTolerancePx = (HEADER_TOLERANCE_BASE_PX * Geometry.widthFactor(profile, screenWidth))
+            .toInt()
+            .coerceAtLeast(1)
         val labelElements = labels.values.toList()
-        val doneByBadge = assignBadges(alertBadges, anchors, profile, screenWidth)
+        val doneByBadge = assignBadges(alertBadges, anchors, profile, screenWidth, screenHeight)
 
         // 每段文字只归属一个部门；标题本身不参与状态判断。
         val assigned = ocr.elements.mapNotNull { element ->
             if (labelElements.any { PageDetector.sameElement(it, element) }) {
                 null
             } else {
-                deptForElement(element, anchors)?.let { nearest -> element to nearest }
+                deptForElement(element, anchors, headerTolerancePx)
+                    ?.let { nearest -> element to nearest }
             }
         }
 
         val statuses = LinkedHashMap<Dept, DeptStatus>()
         for (dept in Dept.entries) {
             val anchor = anchors[dept] ?: continue
-            // 黄色角标是「制造完成」的确定性信号，优先于所有文字判断。
-            if (dept in doneByBadge) {
-                statuses[dept] = DeptStatus(
-                    dept = dept,
-                    state = DeptState.DONE,
-                    confidence = 0.95f,
-                    detail = "卡片黄色角标",
-                )
-                continue
-            }
             val nearby = assigned
                 .asSequence()
                 .filter { (_, nearest) -> nearest == dept }
@@ -81,7 +75,20 @@ object DashboardStatusResolver {
                 }
                 .map { (element, _) -> element }
                 .toList()
-            statuses[dept] = statusFromTexts(dept, nearby, profile)
+            val textStatus = statusFromTexts(dept, nearby, profile)
+            // 黄色角标用于补足「完成卡片没有完成文字」的情况，不覆盖明确的 IDLE / CRAFTING 文字信号。
+            statuses[dept] = if (dept in doneByBadge &&
+                (textStatus.state == DeptState.UNKNOWN || textStatus.state == DeptState.DONE)
+            ) {
+                DeptStatus(
+                    dept = dept,
+                    state = DeptState.DONE,
+                    confidence = 0.95f,
+                    detail = "卡片黄色角标",
+                )
+            } else {
+                textStatus
+            }
         }
         return Resolution(statuses, anchors)
     }
@@ -151,9 +158,14 @@ object DashboardStatusResolver {
      * 因此优先只在「位于文字上方」的锚点中找；右侧设施列表等文字上方
      * 没有合适锚点时，再退回全局最近。
      */
-    private fun deptForElement(element: TextElement, anchors: Map<Dept, Anchor>): Dept? {
+    private fun deptForElement(
+        element: TextElement,
+        anchors: Map<Dept, Anchor>,
+        headerTolerancePx: Int,
+    ): Dept? {
         val centerY = element.rect.center.y
-        val above = anchors.filterValues { it.point.y <= centerY }
+        // 允许同排卡片头部文字因 OCR 框抖动略高于标题中心，避免被上一排卡片抢走。
+        val above = anchors.filterValues { it.point.y - headerTolerancePx <= centerY }
         return nearestDept(element, above) ?: nearestDept(element, anchors)
     }
 
@@ -187,13 +199,21 @@ object DashboardStatusResolver {
         anchors: Map<Dept, Anchor>,
         profile: UiProfile,
         screenWidth: Int,
+        screenHeight: Int,
     ): Set<Dept> {
         val cfg = profile.dashboard.doneBadge
         if (!cfg.enabled || badges.isEmpty() || anchors.isEmpty()) return emptySet()
-        val scale = Geometry.widthFactor(profile, screenWidth)
-        val minDx = cfg.minDxPx * scale
-        val maxDx = cfg.maxDxPx * scale
-        val maxDy = cfg.maxDyPx * scale
+        val widthScale = Geometry.widthFactor(profile, screenWidth)
+        val heightScale = if (profile.baseHeight > 0 && screenHeight > 0) {
+            screenHeight.toDouble() / profile.baseHeight.toDouble()
+        } else {
+            widthScale
+        }
+        val minDx = cfg.minDxPx * widthScale
+        val maxDx = cfg.maxDxPx * widthScale
+        val maxDownDy = cfg.maxDyPx * heightScale
+        // 角标在卡片右上角、标题略下方；只容忍很小的向上偏移，防止上排卡片底部的金色元素串给下排。
+        val maxUpDy = minOf(BADGE_MAX_UP_DY_BASE_PX * heightScale, maxDownDy)
 
         val result = HashSet<Dept>()
         for (badge in badges) {
@@ -204,9 +224,10 @@ object DashboardStatusResolver {
             var bestDistance = Long.MAX_VALUE
             for ((dept, anchor) in anchors) {
                 val dx = badge.x - anchor.point.x
-                val dy = kotlin.math.abs(badge.y - anchor.point.y)
-                if (dx < minDx || dx > maxDx || dy > maxDy) continue
-                val distance = dx.toLong() * dx + dy.toLong() * dy
+                val signedDy = badge.y - anchor.point.y
+                if (dx < minDx || dx > maxDx) continue
+                if (signedDy < -maxUpDy || signedDy > maxDownDy) continue
+                val distance = dx.toLong() * dx + signedDy.toLong() * signedDy
                 if (distance < bestDistance) {
                     bestDistance = distance
                     best = dept
@@ -235,7 +256,7 @@ object DashboardStatusResolver {
 
         // 1. 空闲
         val idleElement = nearby.firstOrNull {
-            TextParser.isIdle(it.text, dashboard.idleKeywords)
+            TextParser.isIdle(it.text, dashboard.idleKeywords, profile.text)
         }
         if (idleElement != null) {
             return DeptStatus(
@@ -262,7 +283,7 @@ object DashboardStatusResolver {
 
         // 3. 明确显示「制造中」但没有计时器：不能按“无状态”回退成 DONE。
         val craftingElement = nearby.firstOrNull {
-            TextParser.containsAny(it.text, dashboard.craftingKeywords)
+            TextParser.containsAny(it.text, dashboard.craftingKeywords, profile.text)
         }
         if (craftingElement != null) {
             return DeptStatus(
@@ -275,7 +296,7 @@ object DashboardStatusResolver {
 
         // 4. 完成
         val doneElement = nearby.firstOrNull {
-            TextParser.isDone(it.text, dashboard.doneKeywords)
+            TextParser.isDone(it.text, dashboard.doneKeywords, profile.text)
         }
         if (doneElement != null) {
             return DeptStatus(
@@ -326,6 +347,9 @@ object DashboardStatusResolver {
      * 实机 2712×1220 截图标定的卡片标题中心（归一化）。
      * 与 DashboardProfile.departmentAnchorPoints 的默认值保持一致。
      */
+    private const val HEADER_TOLERANCE_BASE_PX = 30
+    private const val BADGE_MAX_UP_DY_BASE_PX = 40
+
     private fun defaultAnchorPoint(dept: Dept): FloatPoint = when (dept) {
         Dept.TECH -> FloatPoint(0.195f, 0.186f)
         Dept.WORK -> FloatPoint(0.338f, 0.186f)

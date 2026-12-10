@@ -108,4 +108,20 @@ class TextParserTest {
         assertFalse(TextParser.isDone("已完成", listOf("好了")))
         assertFalse(TextParser.isDone("制造中"))
     }
+
+    @Test
+    fun `parsePrice 归一化全角逗号数字并拒绝畸形逗号和溢出 ID`() {
+        assertEquals(12345, TextParser.parsePrice("单价 12，345 哈弗币", AuctionProfile()))
+        assertEquals(12345, TextParser.parsePrice("１２，３４５", AuctionProfile()))
+        assertNull(TextParser.parsePrice("1,,", AuctionProfile()))
+        assertEquals(4364, TextParser.parsePrice("ID:999999999999 价格 4,364", AuctionProfile()))
+    }
+
+    @Test
+    fun `parseTimer 校验分秒范围与数字边界并容忍冒号空格`() {
+        assertEquals(25201, TextParser.parseTimer("07 : 00 : 01", textProfile))
+        assertNull(TextParser.parseTimer("12:99", textProfile))
+        assertNull(TextParser.parseTimer("1:99:99", textProfile))
+        assertNull(TextParser.parseTimer("1234:5678", textProfile))
+    }
 }

@@ -25,6 +25,14 @@ class CatalogIndex(catalog: Catalog) {
         }
     }
 
+    /** 从 catalog.aliases 提取的 OCR 纠错映射（alias -> canonical）。 */
+    val ocrReplacements: Map<String, String> = buildMap {
+        for ((wrong, targets) in catalog.aliases) {
+            val canonical = targets.firstOrNull { it.isNotBlank() } ?: continue
+            if (wrong.isNotBlank()) put(wrong, canonical)
+        }
+    }
+
     fun entries(dept: Dept): List<CatalogEntry> = byDept[dept].orEmpty()
 
     fun candidates(dept: Dept): List<String> = entries(dept).map { it.name }

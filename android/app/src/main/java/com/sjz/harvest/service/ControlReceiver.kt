@@ -17,7 +17,7 @@ class ControlReceiver : BroadcastReceiver() {
         when (action) {
             ACTION_PAUSE -> AutomationController.pause()
             ACTION_RESUME -> AutomationController.resume()
-            ACTION_STOP -> AutomationController.stop()
+            ACTION_STOP -> AutomationController.stop(context)
             else -> LogBus.w(TAG, "未知动作: $action")
         }
     }

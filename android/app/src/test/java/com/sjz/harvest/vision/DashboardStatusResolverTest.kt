@@ -309,4 +309,36 @@ class DashboardStatusResolverTest {
 
         assertEquals(DeptState.UNKNOWN, result.statuses.getValue(Dept.TECH).state)
     }
+
+    @Test
+    fun `上排卡片底部的黄色元素不会把下排卡片误判为已完成`() {
+        val result = DashboardStatusResolver.resolve(
+            ocr(*labels()),
+            profile,
+            screenWidth,
+            screenHeight,
+            // y=530 位于上排技术中心卡片下半部，距下排制药台(y=741)上方 211px。
+            alertBadges = listOf(PointI(738, 530)),
+        )
+
+        assertEquals(DeptState.UNKNOWN, result.statuses.getValue(Dept.MEDICAL).state)
+    }
+
+    @Test
+    fun `黄色角标不覆盖明确的空闲或计时器状态`() {
+        val result = DashboardStatusResolver.resolve(
+            ocr(
+                *labels(),
+                element("空闲中", 529, 449),
+                element("07:00:01", 917, 449),
+            ),
+            profile,
+            screenWidth,
+            screenHeight,
+            alertBadges = listOf(PointI(738, 322), PointI(1126, 322)),
+        )
+
+        assertEquals(DeptState.IDLE, result.statuses.getValue(Dept.TECH).state)
+        assertEquals(DeptState.CRAFTING, result.statuses.getValue(Dept.WORK).state)
+    }
 }

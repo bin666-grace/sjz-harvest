@@ -145,4 +145,27 @@ class PageDetectorTest {
         assertEquals(20, PageDetector.rectDistance(label.rect, near.rect))
         assertTrue(PageDetector.rectDistance(label.rect, far.rect) > 200)
     }
+
+    @Test
+    fun `包含材料的普通词汇不误判为制造弹窗`() {
+        assertEquals(
+            Page.AUCTION,
+            PageDetector.detect(ocr("交易行", "最低价", "建筑材料"), profile),
+        )
+        assertEquals(
+            Page.UNKNOWN,
+            PageDetector.detect(ocr("升级材料", "材料不足"), profile),
+        )
+    }
+
+    @Test
+    fun `单标题在 4K 屏下按屏幕宽度缩放搜索半径并识别制造中`() {
+        val label = TextElement("技术中心", RectI(500, 300, 200, 60))
+        // 距离约 440px：1920 基准半径 360px 够不到，3840 缩放后 720px 可以命中。
+        val status = TextElement("制造中", RectI(500, 800, 160, 50))
+        assertEquals(
+            Page.DASHBOARD,
+            PageDetector.detect(ocr(label, status), profile, screenWidth = 3840),
+        )
+    }
 }

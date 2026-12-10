@@ -27,16 +27,18 @@ object BitmapOps {
         val safe = Geometry.clamp(rect, src.width, src.height)
         if (safe.isEmpty()) return Bitmap.createBitmap(1, 1, Bitmap.Config.ARGB_8888)
 
-        val output = Bitmap.createBitmap(safe.w, safe.h, Bitmap.Config.ARGB_8888)
-        val canvas = Canvas(output)
-        val paint = Paint(Paint.FILTER_BITMAP_FLAG or Paint.ANTI_ALIAS_FLAG)
-        canvas.drawBitmap(
-            src,
-            Rect(safe.x, safe.y, safe.right, safe.bottom),
-            Rect(0, 0, safe.w, safe.h),
-            paint,
-        )
-        return output
+        return withSoftwareBitmap(src) { readable ->
+            val output = Bitmap.createBitmap(safe.w, safe.h, Bitmap.Config.ARGB_8888)
+            val canvas = Canvas(output)
+            val paint = Paint(Paint.FILTER_BITMAP_FLAG or Paint.ANTI_ALIAS_FLAG)
+            canvas.drawBitmap(
+                readable,
+                Rect(safe.x, safe.y, safe.right, safe.bottom),
+                Rect(0, 0, safe.w, safe.h),
+                paint,
+            )
+            output
+        }
     }
 
     /**
@@ -49,29 +51,29 @@ object BitmapOps {
         val targetWidth = src.width * factor
         val targetHeight = src.height * factor
         if (targetWidth <= 0 || targetHeight <= 0) return copyOf(src)
-        val scaled = Bitmap.createScaledBitmap(src, targetWidth, targetHeight, true)
-        return if (scaled === src) copyOf(src) else scaled
+        return withSoftwareBitmap(src) { readable ->
+            val scaled = Bitmap.createScaledBitmap(readable, targetWidth, targetHeight, true)
+            if (scaled === readable) copyOf(readable) else scaled
+        }
     }
 
     /** 转灰度图（用于材料探针/白色像素统计前的预处理）。 */
     fun toGrayscale(src: Bitmap): Bitmap {
         require(!src.isRecycled) { "源 Bitmap 已被回收" }
-        val output = Bitmap.createBitmap(src.width, src.height, Bitmap.Config.ARGB_8888)
-        val canvas = Canvas(output)
-        val paint = Paint(Paint.ANTI_ALIAS_FLAG)
-        paint.colorFilter = ColorMatrixColorFilter(ColorMatrix().apply { setSaturation(0f) })
-        canvas.drawBitmap(src, 0f, 0f, paint)
-        return output
+        return withSoftwareBitmap(src) { readable ->
+            val output = Bitmap.createBitmap(readable.width, readable.height, Bitmap.Config.ARGB_8888)
+            val canvas = Canvas(output)
+            val paint = Paint(Paint.ANTI_ALIAS_FLAG)
+            paint.colorFilter = ColorMatrixColorFilter(ColorMatrix().apply { setSaturation(0f) })
+            canvas.drawBitmap(readable, 0f, 0f, paint)
+            output
+        }
     }
 
     /** 确保 bitmap 是 ARGB_8888（ML Kit 对软件位图更稳定）。 */
     fun ensureArgb8888(src: Bitmap): Bitmap {
         require(!src.isRecycled) { "源 Bitmap 已被回收" }
-        return if (src.config == Bitmap.Config.ARGB_8888 && src.isMutable) {
-            copyOf(src)
-        } else {
-            src.copy(Bitmap.Config.ARGB_8888, false) ?: copyOf(src)
-        }
+        return copyOf(src)
     }
 
     /**
@@ -105,30 +107,50 @@ object BitmapOps {
         val height = bitmap.height
         if (width <= 0 || height <= 0) return 0.0
 
-        // 采样步长：目标约 100×100 个采样点，既够稳定又不会卡主线程。
-        val step = max(1, min(width, height) / 100)
-        var hit = 0
-        var total = 0
-        val pixel = IntArray(1)
-        var y = 0
-        while (y < height) {
-            var x = 0
-            while (x < width) {
-                bitmap.getPixels(pixel, 0, 1, x, y, 1, 1)
-                val color = pixel[0]
-                val r = (color shr 16) and 0xFF
-                val g = (color shr 8) and 0xFF
-                val b = color and 0xFF
-                if (predicate(r, g, b)) hit++
-                total++
-                x += step
+        return withSoftwareBitmap(bitmap) { readable ->
+            // 采样步长：目标约 100×100 个采样点，既够稳定又不会卡主线程。
+            val step = max(1, min(width, height) / 100)
+            var hit = 0
+            var total = 0
+            val pixel = IntArray(1)
+            var y = 0
+            while (y < height) {
+                var x = 0
+                while (x < width) {
+                    readable.getPixels(pixel, 0, 1, x, y, 1, 1)
+                    val color = pixel[0]
+                    val r = (color shr 16) and 0xFF
+                    val g = (color shr 8) and 0xFF
+                    val b = color and 0xFF
+                    if (predicate(r, g, b)) hit++
+                    total++
+                    x += step
+                }
+                y += step
             }
-            y += step
+            if (total == 0) 0.0 else hit.toDouble() / total.toDouble()
         }
-        return if (total == 0) 0.0 else hit.toDouble() / total.toDouble()
     }
 
-    private fun copyOf(src: Bitmap): Bitmap =
-        src.copy(Bitmap.Config.ARGB_8888, false)
-            ?: Bitmap.createBitmap(src.width, src.height, Bitmap.Config.ARGB_8888)
+    private inline fun <T> withSoftwareBitmap(src: Bitmap, block: (Bitmap) -> T): T {
+        if (src.config != Bitmap.Config.HARDWARE) return block(src)
+        val software = src.copy(Bitmap.Config.ARGB_8888, false)
+            ?: throw IllegalStateException("无法把 HARDWARE Bitmap 转换为软件位图")
+        return try {
+            block(software)
+        } finally {
+            if (!software.isRecycled) software.recycle()
+        }
+    }
+
+    private fun copyOf(src: Bitmap): Bitmap {
+        src.copy(Bitmap.Config.ARGB_8888, false)?.let { return it }
+        if (src.config == Bitmap.Config.HARDWARE) {
+            throw IllegalStateException("无法拷贝 HARDWARE Bitmap")
+        }
+        val output = Bitmap.createBitmap(src.width, src.height, Bitmap.Config.ARGB_8888)
+        val canvas = Canvas(output)
+        canvas.drawBitmap(src, 0f, 0f, null)
+        return output
+    }
 }

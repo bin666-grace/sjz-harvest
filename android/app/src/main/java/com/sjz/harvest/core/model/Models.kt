@@ -74,8 +74,17 @@ data class RectI(val x: Int, val y: Int, val w: Int, val h: Int) {
     fun contains(point: PointI): Boolean =
         point.x in x until right && point.y in y until bottom
 
-    fun inset(px: Int): RectI =
-        RectI(x + px, y + px, (w - 2 * px).coerceAtLeast(1), (h - 2 * px).coerceAtLeast(1))
+    fun inset(px: Int): RectI {
+        val safePx = px.coerceAtLeast(0)
+        val dx = safePx.coerceAtMost((w - 1).coerceAtLeast(0) / 2)
+        val dy = safePx.coerceAtMost((h - 1).coerceAtLeast(0) / 2)
+        return RectI(
+            x + dx,
+            y + dy,
+            (w - 2 * dx).coerceAtLeast(1),
+            (h - 2 * dy).coerceAtLeast(1),
+        )
+    }
 
     fun scaled(factor: Double): RectI = RectI(
         (x * factor).toInt(),

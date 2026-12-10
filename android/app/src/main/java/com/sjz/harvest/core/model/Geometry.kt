@@ -11,7 +11,7 @@ import kotlin.math.roundToInt
  */
 object Geometry {
     fun widthFactor(profile: UiProfile, screenWidth: Int): Double =
-        screenWidth.toDouble() / profile.baseWidth.toDouble()
+        if (profile.baseWidth <= 0) 1.0 else screenWidth.toDouble() / profile.baseWidth.toDouble()
 
     fun scalePoint(point: PointI, profile: UiProfile, screenWidth: Int): PointI =
         point.scaled(widthFactor(profile, screenWidth))
@@ -32,16 +32,16 @@ object Geometry {
             (y * screenHeight).roundToInt().coerceIn(0, (screenHeight - 1).coerceAtLeast(0)),
         )
 
-    /** profile 坐标 -> 实际屏幕坐标；rect 为空表示全屏。 */
+    /** profile 坐标 -> 实际屏幕坐标；rect 为空表示全屏，非空时限制在屏幕内。 */
     fun resolveRect(
         rect: RectI?,
         profile: UiProfile,
         screenWidth: Int,
         screenHeight: Int,
     ): RectI = if (rect == null) {
-        RectI(0, 0, screenWidth, screenHeight)
+        RectI(0, 0, screenWidth.coerceAtLeast(0), screenHeight.coerceAtLeast(0))
     } else {
-        scaleRect(rect, profile, screenWidth)
+        clamp(scaleRect(rect, profile, screenWidth), screenWidth, screenHeight)
     }
 
     fun isSupportedWidth(profile: UiProfile, screenWidth: Int): Boolean =
@@ -51,10 +51,12 @@ object Geometry {
 
     /** 把 rect 限制在画面内，防止 OCR/裁剪越界。 */
     fun clamp(rect: RectI, screenWidth: Int, screenHeight: Int): RectI {
-        val left = rect.x.coerceIn(0, screenWidth)
-        val top = rect.y.coerceIn(0, screenHeight)
-        val right = (rect.x + rect.w).coerceIn(left, screenWidth)
-        val bottom = (rect.y + rect.h).coerceIn(top, screenHeight)
+        val maxW = screenWidth.coerceAtLeast(0)
+        val maxH = screenHeight.coerceAtLeast(0)
+        val left = rect.x.coerceIn(0, maxW)
+        val top = rect.y.coerceIn(0, maxH)
+        val right = (rect.x + rect.w).coerceIn(left, maxW)
+        val bottom = (rect.y + rect.h).coerceIn(top, maxH)
         return RectI.fromLTRB(left, top, right, bottom)
     }
 }

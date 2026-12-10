@@ -37,9 +37,13 @@ class MlKitOcrEngine(
         TextRecognition.getClient(ChineseTextRecognizerOptions.Builder().build())
 
     private val mutex = Mutex()
+    private val stateLock = Any()
 
     @Volatile
     private var closed = false
+
+    private var activeTasks = 0
+    private var recognizerClosed = false
 
     override suspend fun recognize(bitmap: Bitmap, hint: String): OcrResult {
         if (closed) {
@@ -57,22 +61,60 @@ class MlKitOcrEngine(
                 return@withLock OcrResult.EMPTY
             }
 
-            var upscaled: Bitmap? = null
+            var ownedInput: Bitmap? = null
+            val bitmapLock = Any()
+            var inFlightForBitmap = 0
+            var releaseRequested = false
+
+            fun releaseBitmapIfIdle() {
+                var toRecycle: Bitmap? = null
+                synchronized(bitmapLock) {
+                    if (releaseRequested && inFlightForBitmap == 0) {
+                        toRecycle = ownedInput
+                        ownedInput = null
+                    }
+                }
+                toRecycle?.let { if (!it.isRecycled) it.recycle() }
+            }
+
             try {
-                // 1080p 及以上截图原样识别即可；再放大 2× 只会增加内存和耗时，
-                // 对 ML Kit 的小字识别提升有限。小图（低分辨率模拟器）才放大。
+                // 1080p 及以上截图按 1× 拷贝；小图放大 2×。
+                // 始终使用引擎自有副本交给 ML Kit，避免协程取消后调用方 recycle 原图导致 JNI 崩溃。
                 val factor = if (bitmap.width >= LARGE_IMAGE_WIDTH_PX) 1 else UPSCALE_FACTOR
-                val input = if (factor == 1) bitmap else BitmapOps.upscale(bitmap, factor)
-                if (input !== bitmap) upscaled = input
+                val input = if (factor == 1) {
+                    BitmapOps.ensureArgb8888(bitmap)
+                } else {
+                    BitmapOps.upscale(bitmap, factor)
+                }
+                ownedInput = input
                 val scale = input.width.toDouble() / bitmap.width.toDouble()
 
                 val attempts = retries.coerceAtLeast(0) + 1
                 var lastError: Throwable? = null
                 for (attempt in 1..attempts) {
+                    if (closed) {
+                        logger.w(TAG, "OCR 重试前引擎已关闭 hint=$hint")
+                        return@withLock OcrResult.EMPTY
+                    }
+                    val acquired = synchronized(stateLock) {
+                        if (closed) {
+                            false
+                        } else {
+                            activeTasks++
+                            true
+                        }
+                    }
+                    if (!acquired) return@withLock OcrResult.EMPTY
+
+                    synchronized(bitmapLock) { inFlightForBitmap++ }
                     try {
-                        val text: Text = recognizer
-                            .process(InputImage.fromBitmap(input, 0))
-                            .await()
+                        val task = recognizer.process(InputImage.fromBitmap(input, 0))
+                        task.addOnCompleteListener {
+                            synchronized(bitmapLock) { inFlightForBitmap-- }
+                            releaseBitmapIfIdle()
+                            onTaskFinished()
+                        }
+                        val text: Text = task.await()
                         val result = toOcrResult(text, scale)
                         logger.d(
                             TAG,
@@ -81,7 +123,7 @@ class MlKitOcrEngine(
                         )
                         return@withLock result
                     } catch (cancelled: CancellationException) {
-                        // 协程取消必须向上传播，不能当作识别失败重试。
+                        // 协程取消必须向上传播；ownedInput 与 recognizer 将由 addOnCompleteListener 延迟回收。
                         throw cancelled
                     } catch (error: Exception) {
                         lastError = error
@@ -104,13 +146,39 @@ class MlKitOcrEngine(
                 logger.e(TAG, "OCR 预处理失败 hint=$hint", error)
                 OcrResult.EMPTY
             } finally {
-                upscaled?.let { if (!it.isRecycled) it.recycle() }
+                synchronized(bitmapLock) { releaseRequested = true }
+                releaseBitmapIfIdle()
             }
         }
     }
 
     override fun close() {
-        closed = true
+        val closeNow = synchronized(stateLock) {
+            closed = true
+            if (activeTasks == 0 && !recognizerClosed) {
+                recognizerClosed = true
+                true
+            } else {
+                false
+            }
+        }
+        if (closeNow) closeRecognizerSafely()
+    }
+
+    private fun onTaskFinished() {
+        val closeNow = synchronized(stateLock) {
+            activeTasks = (activeTasks - 1).coerceAtLeast(0)
+            if (closed && activeTasks == 0 && !recognizerClosed) {
+                recognizerClosed = true
+                true
+            } else {
+                false
+            }
+        }
+        if (closeNow) closeRecognizerSafely()
+    }
+
+    private fun closeRecognizerSafely() {
         try {
             recognizer.close()
         } catch (error: Exception) {

@@ -43,6 +43,7 @@ class ObserverImpl(
             ocr = ocr,
             foregroundGuard = foregroundGuard,
             doneBadge = profile.dashboard.doneBadge,
+            baseWidth = profile.baseWidth,
         ),
         profile = profile,
         logger = logger,
@@ -80,10 +81,10 @@ class ObserverImpl(
             }
         }
 
-        val page = PageDetector.detect(ocrResult, profile)
+        val page = PageDetector.detect(ocrResult, profile, screenWidth)
         val labels = PageDetector.findDepartmentLabels(ocrResult, profile)
 
-        val resolution = if (labels.isEmpty() && page != Page.DASHBOARD) {
+        val resolution = if (page != Page.DASHBOARD || labels.isEmpty()) {
             null
         } else {
             DashboardStatusResolver.resolve(
@@ -96,7 +97,7 @@ class ObserverImpl(
         }
 
         val statuses = resolution?.statuses
-            ?: unknownStatuses("未找到部门标题")
+            ?: unknownStatuses(if (page != Page.DASHBOARD) "当前页面不是总览($page)" else "未找到部门标题")
 
         if (resolution != null && resolution.inferredDepts.isNotEmpty()) {
             logger.i(

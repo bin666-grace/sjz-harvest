@@ -39,6 +39,7 @@ class CalibrationActivity : AppCompatActivity() {
     private var captured: Bitmap? = null
     private var currentStep: Step = Step.VIEWPORT
     private var capturing = false
+    private var mutating = false
 
     private val prefs by lazy {
         getSharedPreferences(PREFS_NAME, MODE_PRIVATE)
@@ -60,6 +61,13 @@ class CalibrationActivity : AppCompatActivity() {
         binding.btnSave.setOnClickListener { saveCurrent() }
 
         loadProfile()
+    }
+
+    override fun onDestroy() {
+        binding.roiEditor.setBitmap(null)
+        captured?.let { if (!it.isRecycled) it.recycle() }
+        captured = null
+        super.onDestroy()
     }
 
     private fun setupStepSpinner() {
@@ -213,7 +221,12 @@ class CalibrationActivity : AppCompatActivity() {
                         getString(R.string.calibration_no_service_message),
                     )
                 val bitmap = service.captureBitmap()
+                if (isFinishing || isDestroyed) {
+                    runCatching { bitmap.recycle() }
+                    return@launch
+                }
                 if (bitmap.width <= 0 || bitmap.height <= 0) {
+                    runCatching { bitmap.recycle() }
                     throw IllegalStateException("empty bitmap")
                 }
 
@@ -291,23 +304,29 @@ class CalibrationActivity : AppCompatActivity() {
             )
         }
 
+        if (mutating || capturing) return
+        mutating = true
+        setActionsEnabled(false)
         lifecycleScope.launch {
-            binding.btnSave.isEnabled = false
-            runCatching {
-                ServiceLocator.configRepository().saveProfile(updated)
-            }.onSuccess {
-                profile = updated
-                toast(R.string.calibration_saved)
-                updateCurrentValueText()
-            }.onFailure { throwable ->
-                toast(
-                    getString(
-                        R.string.calibration_save_failed_fmt,
-                        throwable.message ?: throwable.javaClass.simpleName,
-                    ),
-                )
+            try {
+                runCatching {
+                    ServiceLocator.configRepository().saveProfile(updated)
+                }.onSuccess {
+                    profile = updated
+                    toast(R.string.calibration_saved)
+                    updateCurrentValueText()
+                }.onFailure { throwable ->
+                    toast(
+                        getString(
+                            R.string.calibration_save_failed_fmt,
+                            throwable.message ?: throwable.javaClass.simpleName,
+                        ),
+                    )
+                }
+            } finally {
+                mutating = false
+                if (!isFinishing && !isDestroyed) setActionsEnabled(true)
             }
-            binding.btnSave.isEnabled = true
         }
     }
 
@@ -355,29 +374,42 @@ class CalibrationActivity : AppCompatActivity() {
             )
         }
 
+        if (mutating || capturing) return
+        mutating = true
+        setActionsEnabled(false)
         lifecycleScope.launch {
-            binding.btnSave.isEnabled = false
-            runCatching {
-                ServiceLocator.configRepository().saveProfile(updated)
-            }.onSuccess {
-                profile = updated
-                binding.roiEditor.clearSelection()
-                binding.tvSelection.text = getString(
-                    R.string.calibration_selection_fmt,
-                    getString(R.string.calibration_value_none),
-                )
-                updateCurrentValueText()
-                toast(R.string.calibration_cleared)
-            }.onFailure { throwable ->
-                toast(
-                    getString(
-                        R.string.calibration_save_failed_fmt,
-                        throwable.message ?: throwable.javaClass.simpleName,
-                    ),
-                )
+            try {
+                runCatching {
+                    ServiceLocator.configRepository().saveProfile(updated)
+                }.onSuccess {
+                    profile = updated
+                    binding.roiEditor.clearSelection()
+                    binding.tvSelection.text = getString(
+                        R.string.calibration_selection_fmt,
+                        getString(R.string.calibration_value_none),
+                    )
+                    updateCurrentValueText()
+                    toast(R.string.calibration_cleared)
+                }.onFailure { throwable ->
+                    toast(
+                        getString(
+                            R.string.calibration_save_failed_fmt,
+                            throwable.message ?: throwable.javaClass.simpleName,
+                        ),
+                    )
+                }
+            } finally {
+                mutating = false
+                if (!isFinishing && !isDestroyed) setActionsEnabled(true)
             }
-            binding.btnSave.isEnabled = true
         }
+    }
+
+    private fun setActionsEnabled(enabled: Boolean) {
+        binding.btnSave.isEnabled = enabled
+        binding.btnClear.isEnabled = enabled
+        binding.btnCapture.isEnabled = enabled
+        binding.spinnerStep.isEnabled = enabled
     }
 
     private fun showHelpDialog() {

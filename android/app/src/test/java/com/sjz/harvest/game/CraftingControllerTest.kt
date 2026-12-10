@@ -1023,4 +1023,156 @@ class CraftingControllerTest {
         assertEquals(1, input.backs)
         assertTrue(input.taps.isEmpty())
     }
+
+    @Test
+    fun `一键补齐进入交易行时执行限价校验且超限时绝不买入`() = runTest {
+        val fill = el("一键补齐", 900, 900, 200, 50)
+        val panel = snap(el("红点瞄准镜", 700, 140, 200, 40), fill)
+        val auctionBuy = el("购买", 1400, 900, 160, 50)
+        val auctionPage = snap(
+            el("交易行", 200, 100),
+            el("最低价", 800, 500),
+            el("12,345", 900, 600),
+            auctionBuy,
+        )
+        val ocr = FakeScreenOcr(listOf(itemListPage(), panel, auctionPage))
+        val input = FakeInput()
+        val base = UiProfile(itemList = ItemListProfile(firstRowSelect = false))
+        val profile = base.copy(auction = base.auction.copy(maxUnitPrice = 5000))
+
+        val outcome = controller(
+            ocr,
+            input,
+            profile = profile,
+            safety = SafetyConfig(autoBuyMaterials = true),
+        ).craft(Dept.TECH, PlanEntry("红点瞄准镜", 1))
+
+        assertEquals(CraftOutcome.BUY_FAILED, outcome)
+        assertFalse(auctionBuy.rect.center in input.taps)
+        assertEquals(1, input.backs)
+    }
+
+    @Test
+    fun `生产页因开始制造被判为CRAFT_DIALOG时仍用页面内返回箭头回到总览`() = runTest {
+        val productionWithStart = snap(
+            el("物品一", 100, 240),
+            el("物品二", 100, 320),
+            el("物品三", 100, 400),
+            el("开始制造", 900, 900, 200, 50),
+        )
+        val upgrade = snap(
+            el("升级条件", 100, 300),
+            el("前往生产", 900, 900, 200, 50),
+        )
+        val ocr = FakeScreenOcr(listOf(productionWithStart, upgrade, dashboard()))
+        val input = FakeInput()
+
+        assertTrue(controller(ocr, input).recoverToDashboard())
+        assertEquals(listOf(PointI(72, 102), PointI(72, 102)), input.taps)
+        assertEquals(0, input.backs)
+    }
+
+    @Test
+    fun `确认弹窗优先点击确定而非取消并继续退出下层部门页`() = runTest {
+        val cancel = el("取消", 600, 700, 120, 50)
+        val confirm = el("确定", 1000, 700, 120, 50)
+        val popup = snap(cancel, confirm)
+        val department = snap(
+            el("技术中心", 250, 180),
+            el("物品一", 100, 300),
+            el("物品二", 100, 360),
+            el("物品三", 100, 420),
+            el("物品四", 100, 480),
+            el("物品五", 100, 540),
+        )
+        val ocr = FakeScreenOcr(listOf(popup, department, dashboard()))
+        val input = FakeInput()
+
+        assertTrue(controller(ocr, input).recoverToDashboard())
+        assertEquals(listOf(confirm.rect.center, PointI(72, 102)), input.taps)
+        assertFalse(cancel.rect.center in input.taps)
+    }
+
+    @Test
+    fun `开始制造消失后不被常驻制造页签干扰误判失败`() = runTest {
+        val afterWithTab = snap(
+            el("制造", 100, 100, 80, 40),
+            el("物品一", 100, 300),
+        )
+        val ocr = FakeScreenOcr(listOf(craftPanel(), afterWithTab))
+        val input = FakeInput()
+
+        val outcome = controller(ocr, input).craft(Dept.TECH, PlanEntry("红点瞄准镜", 1))
+
+        assertEquals(CraftOutcome.SUCCESS, outcome)
+        assertEquals(0, input.backs)
+    }
+
+    @Test
+    fun `子串匹配不误选高阶弹药变体且默认滚动落在左列表内`() = runTest {
+        val variant = el("5.56x45mm M855A1", 100, 300, 260, 40)
+        val exact = el("5.56x45mm M855", 100, 420, 240, 40)
+        val list = snap(
+            variant,
+            exact,
+            el("等级", 100, 500),
+            el("详情", 100, 560),
+            el("数量", 100, 620),
+            el("已解锁", 100, 680),
+        )
+        val panel = craftPanel(detailTitle = "5.56x45mm M855")
+        val ocr = FakeScreenOcr(listOf(list, panel, itemListPage(target = null)))
+        val input = FakeInput()
+
+        val outcome = controller(ocr, input).craft(Dept.WORK, PlanEntry("5.56x45mm M855", 1))
+
+        assertEquals(CraftOutcome.SUCCESS, outcome)
+        assertEquals(exact.rect.center, input.taps.first())
+        assertFalse(variant.rect.center in input.taps)
+
+        // 另测默认滚动点落在左侧 viewport (x=0..600) 内，而不是屏幕中线 960。
+        val emptyPage = itemListPage(target = null)
+        val scrollInput = FakeInput()
+        controller(FakeScreenOcr(listOf(emptyPage, emptyPage)), scrollInput)
+            .craft(Dept.TECH, PlanEntry("不存在", 1))
+        assertEquals(1, scrollInput.swipes.size)
+        assertTrue(scrollInput.swipes.first().first.x in 1..599)
+    }
+
+    @Test
+    fun `补料确认页忽略武器型号与数量数字避免绕过价格上限`() = runTest {
+        val fill = el("一键补齐", 900, 900, 200, 50)
+        val panel = snap(el("红点瞄准镜", 700, 140, 200, 40), fill)
+        val confirm = el("确认", 900, 950, 160, 50)
+        // 页面只有型号 M855 和数量 120发，没有任何真实价格 → 必须拒绝点击确认。
+        val confirmPage = snap(
+            el("5.56x45mm M855", 800, 500),
+            el("120发", 800, 560),
+            confirm,
+        )
+        val ocr = FakeScreenOcr(listOf(itemListPage(), panel, confirmPage))
+        val input = FakeInput()
+
+        val outcome = controller(
+            ocr,
+            input,
+            safety = SafetyConfig(autoBuyMaterials = true),
+        ).craft(Dept.TECH, PlanEntry("红点瞄准镜", 1))
+
+        assertEquals(CraftOutcome.MISSING_MATERIALS, outcome)
+        assertFalse(confirm.rect.center in input.taps)
+    }
+
+    @Test
+    fun `工作台详情标题带堆叠数量后缀如星号120时仍通过预审`() = runTest {
+        val panel = craftPanel(detailTitle = "9x39mm BP * 120")
+        val ocr = FakeScreenOcr(listOf(itemListPage(target = "9x39mm BP"), panel, itemListPage(target = null)))
+        val input = FakeInput()
+
+        val outcome = controller(ocr, input, profile = UiProfile())
+            .craft(Dept.WORK, PlanEntry("9x39mm BP", 1))
+
+        assertEquals(CraftOutcome.SUCCESS, outcome)
+        assertEquals(listOf(PointI(326, 258), PointI(1000, 925)), input.taps)
+    }
 }

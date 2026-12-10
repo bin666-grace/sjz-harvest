@@ -14,22 +14,18 @@ import kotlinx.serialization.json.Json
 object ServiceLocator {
 
     @Volatile
-    private var appContext: Context? = null
-
-    @Volatile
     private var repository: ConfigRepository? = null
 
     private val jsonInstance: Json = AssetConfigRepository.DefaultJson
 
     fun init(context: Context) {
-        if (appContext != null) return
+        if (repository != null) return
         synchronized(this) {
-            if (appContext != null) return
+            if (repository != null) return
             val ctx = context.applicationContext
-            appContext = ctx
-            repository = AssetConfigRepository(ctx, LogBus, jsonInstance)
-            // 先给日志一个合理的默认上限；加载到 appConfig 后 Controller 会按配置重设。
+            // 先初始化日志与仓库，最后发布 repository，避免并发线程看到半初始化状态。
             LogBus.install(ctx, DEFAULT_LOG_LINES)
+            repository = AssetConfigRepository(ctx, LogBus, jsonInstance)
         }
     }
 

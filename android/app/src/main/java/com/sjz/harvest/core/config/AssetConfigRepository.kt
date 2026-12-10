@@ -255,8 +255,20 @@ class AssetConfigRepository(
             )
             return
         } catch (e: Exception) {
-            if (target.exists()) target.delete()
-            if (!temp.renameTo(target)) {
+            // 兜底：先把原文件移到 .bak，确认新文件就位后再删备份，避免覆盖失败丢失原配置。
+            val backup = File(target.parentFile, target.name + ".bak")
+            val backedUp = if (target.exists()) {
+                if (backup.exists()) backup.delete()
+                target.renameTo(backup)
+            } else {
+                false
+            }
+            if (temp.renameTo(target)) {
+                if (backedUp) backup.delete()
+            } else {
+                if (backedUp && !target.exists()) {
+                    backup.renameTo(target)
+                }
                 throw SjzException.ConfigError("替换配置文件失败: ${target.name}", e)
             }
         }

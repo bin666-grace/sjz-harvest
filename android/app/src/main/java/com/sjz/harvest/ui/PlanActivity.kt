@@ -210,14 +210,23 @@ class PlanActivity : AppCompatActivity() {
     }
 
     private fun onDelete(index: Int) {
-        val list = planMap[currentDept] ?: return
+        val dept = currentDept
+        val list = planMap[dept] ?: return
         val entry = list.getOrNull(index) ?: return
         MaterialAlertDialogBuilder(this)
             .setTitle(R.string.plan_delete_confirm_title)
             .setMessage(getString(R.string.plan_delete_confirm_message_fmt, entry.item))
             .setPositiveButton(R.string.action_delete) { _, _ ->
-                list.removeAt(index)
-                markDirty()
+                val targetList = planMap[dept] ?: return@setPositiveButton
+                val currentIdx = if (targetList.getOrNull(index) == entry) {
+                    index
+                } else {
+                    targetList.indexOf(entry)
+                }
+                if (currentIdx >= 0) {
+                    targetList.removeAt(currentIdx)
+                    markDirty()
+                }
             }
             .setNegativeButton(R.string.action_cancel, null)
             .show()
@@ -260,8 +269,21 @@ class PlanActivity : AppCompatActivity() {
         val dialog = MaterialAlertDialogBuilder(this)
             .setTitle(getString(R.string.plan_add_title_fmt, dept.label))
             .setView(dialogBinding.root)
+            .setNeutralButton(R.string.plan_add_custom, null)
             .setNegativeButton(R.string.action_cancel, null)
             .create()
+
+        dialog.setOnShowListener {
+            dialog.getButton(AlertDialog.BUTTON_NEUTRAL).setOnClickListener {
+                val customName = dialogBinding.etSearch.text?.toString()?.trim().orEmpty()
+                if (customName.isEmpty()) {
+                    toast(R.string.plan_add_custom_empty)
+                    return@setOnClickListener
+                }
+                dialog.dismiss()
+                askCount(customName)
+            }
+        }
 
         dialogBinding.lvCatalog.setOnItemClickListener { _, _, position, _ ->
             val entry = filtered.getOrNull(position) ?: return@setOnItemClickListener

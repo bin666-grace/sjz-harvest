@@ -51,23 +51,36 @@ class AutomationForegroundService : Service() {
     }
 
     override fun onDestroy() {
-        // DETACH：保留最后的运行/错误通知，由 NotificationHelper.cancel 决定何时清除。
-        stopForeground(STOP_FOREGROUND_DETACH)
-        LogBus.i(TAG, "自动化前台服务已停止")
+        // 用户主动停止时 REMOVE 彻底移除前台通知；异常/完成停止时 DETACH 保留最终状态通知。
+        val behavior = if (removeNotificationOnDestroy) {
+            STOP_FOREGROUND_REMOVE
+        } else {
+            STOP_FOREGROUND_DETACH
+        }
+        stopForeground(behavior)
+        LogBus.i(TAG, "自动化前台服务已停止（removeNotification=$removeNotificationOnDestroy）")
         super.onDestroy()
     }
 
     companion object {
         private const val TAG = "AutomationFgs"
 
+        @Volatile
+        private var removeNotificationOnDestroy: Boolean = false
+
         /** 必须在应用处于前台（用户刚点了开始/继续）时调用。 */
         fun start(context: Context) {
+            removeNotificationOnDestroy = false
             val intent = Intent(context, AutomationForegroundService::class.java)
             ContextCompat.startForegroundService(context, intent)
         }
 
-        fun stop(context: Context) {
+        fun stop(context: Context, removeNotification: Boolean = false) {
+            removeNotificationOnDestroy = removeNotification
             context.stopService(Intent(context, AutomationForegroundService::class.java))
+            if (removeNotification) {
+                NotificationHelper.cancel(context)
+            }
         }
     }
 }

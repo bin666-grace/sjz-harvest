@@ -39,8 +39,18 @@ object Scheduler {
 
         val crafting = statuses.values.filter { it.state == DeptState.CRAFTING }
         if (crafting.isNotEmpty()) {
-            val minRemaining = crafting.mapNotNull { it.remainingSec }.minOrNull() ?: 0
-            return maxOf(MIN_CRAFTING_SEC, minRemaining.toLong() + safeBuffer.toLong())
+            val hasUnknownTimer = crafting.any { it.remainingSec == null }
+            val knownMin = crafting.mapNotNull { it.remainingSec?.coerceAtLeast(0) }.minOrNull()
+            if (knownMin == null) {
+                return maxOf(MIN_CRAFTING_SEC, safeBuffer.toLong())
+            }
+            val knownWake = maxOf(MIN_CRAFTING_SEC, knownMin.toLong() + safeBuffer.toLong())
+            // 若存在未读到倒计时的制造中部门，不能按另一个长计时部门休眠数小时，限定短间隔复查。
+            return if (hasUnknownTimer) {
+                minOf(knownWake, UNKNOWN_RETRY_SEC)
+            } else {
+                knownWake
+            }
         }
 
         val allUnknown = statuses.isEmpty() ||

@@ -27,6 +27,12 @@ object InputFactory {
         logger: AppLogger,
         /** 自动化传入游戏包名；每次手势前校验前台，诊断可传 null。 */
         requiredPackage: String? = null,
+        /** 实时读取当前屏幕尺寸，避免启动时竖屏尺寸在横屏游戏中截断坐标。 */
+        screenSizeProvider: () -> Pair<Int, Int> = {
+            SjzAccessibilityService.instance.value?.screenSize()
+                ?.takeIf { it.first > 0 && it.second > 0 }
+                ?: screenSize
+        },
     ): InputController {
         val backend = config.backend.trim().lowercase()
 
@@ -35,9 +41,20 @@ object InputFactory {
             return DryRunInput(logger)
         }
 
+        val liveServiceProvider: () -> SjzAccessibilityService? = {
+            SjzAccessibilityService.instance.value
+        }
+
         return when (backend) {
             "root" -> {
-                val root = RootShellInput.create(config, screenSize, logger)
+                val root = RootShellInput.create(
+                    config = config,
+                    screenSize = screenSize,
+                    logger = logger,
+                    boundsProvider = screenSizeProvider,
+                    serviceProvider = if (requiredPackage != null) liveServiceProvider else null,
+                    requiredPackage = requiredPackage,
+                )
                 if (!root.isAvailable()) {
                     root.close()
                     throw SjzException.InputUnavailable("root 输入不可用：su 未授权或设备未 root")
@@ -54,7 +71,14 @@ object InputFactory {
             )
 
             "auto", "" -> {
-                val root = RootShellInput.create(config, screenSize, logger)
+                val root = RootShellInput.create(
+                    config = config,
+                    screenSize = screenSize,
+                    logger = logger,
+                    boundsProvider = screenSizeProvider,
+                    serviceProvider = if (requiredPackage != null) liveServiceProvider else null,
+                    requiredPackage = requiredPackage,
+                )
                 if (root.isAvailable()) {
                     logger.i(TAG, "auto 选择 root 输入后端")
                     root
@@ -63,7 +87,7 @@ object InputFactory {
                     if (service != null) {
                         logger.i(TAG, "auto 选择无障碍手势输入后端")
                         AccessibilityGestureInput(
-                            serviceProvider = { SjzAccessibilityService.instance.value ?: service },
+                            serviceProvider = liveServiceProvider,
                             config = config,
                             screenSize = screenSize,
                             logger = logger,
@@ -92,7 +116,7 @@ object InputFactory {
             throw SjzException.AccessibilityServiceUnavailable()
         }
         return AccessibilityGestureInput(
-            serviceProvider = { SjzAccessibilityService.instance.value ?: service },
+            serviceProvider = { SjzAccessibilityService.instance.value },
             config = config,
             screenSize = screenSize,
             logger = logger,

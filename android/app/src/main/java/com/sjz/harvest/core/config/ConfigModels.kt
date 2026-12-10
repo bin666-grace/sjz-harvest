@@ -110,7 +110,7 @@ data class UiProfile(
     val name: String = "default-1080p",
     val baseWidth: Int = 1920,
     val baseHeight: Int = 1080,
-    val supportedWidths: List<Int> = listOf(1920, 2560, 3840),
+    val supportedWidths: List<Int> = listOf(1280, 1600, 1920, 2560, 2712, 3840),
     val dashboard: DashboardProfile = DashboardProfile(),
     val itemList: ItemListProfile = ItemListProfile(),
     val craft: CraftProfile = CraftProfile(),

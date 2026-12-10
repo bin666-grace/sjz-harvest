@@ -75,8 +75,52 @@ class HarvestFlow(
             while (attempt < 2 && observation.page != Page.DASHBOARD) {
                 attempt++
                 record(ActionKind.BACK, "恢复总览（第 $attempt 次，page=${observation.page}）")
-                val recovered = crafter.recoverToDashboard()
-                observation = observer.observe()
+                val recovered = try {
+                    crafter.recoverToDashboard()
+                } catch (cancelled: CancellationException) {
+                    throw cancelled
+                } catch (foreground: SjzException.GameNotForeground) {
+                    return abortedForeground(actions, foreground)
+                } catch (pageError: SjzException.PageNotRecognized) {
+                    return CycleResult(
+                        statuses = observation.statuses,
+                        actions = actions.toList(),
+                        nextWakeSec = RETRY_AFTER_STOP_SEC,
+                        stopped = true,
+                        error = pageError.message ?: "页面未识别",
+                    )
+                } catch (captureError: SjzException.CaptureFailed) {
+                    return CycleResult(
+                        statuses = observation.statuses,
+                        actions = actions.toList(),
+                        nextWakeSec = RETRY_AFTER_STOP_SEC,
+                        stopped = true,
+                        error = captureError.message ?: "截屏失败",
+                    )
+                } catch (inputError: SjzException.InputUnavailable) {
+                    return CycleResult(
+                        statuses = observation.statuses,
+                        actions = actions.toList(),
+                        nextWakeSec = RETRY_AFTER_STOP_SEC,
+                        stopped = true,
+                        error = inputError.message ?: "输入不可用",
+                    )
+                } catch (serviceError: SjzException.AccessibilityServiceUnavailable) {
+                    return CycleResult(
+                        statuses = observation.statuses,
+                        actions = actions.toList(),
+                        nextWakeSec = RETRY_AFTER_STOP_SEC,
+                        stopped = true,
+                        error = serviceError.message ?: "无障碍服务不可用",
+                    )
+                }
+                observation = try {
+                    observer.observe()
+                } catch (cancelled: CancellationException) {
+                    throw cancelled
+                } catch (foreground: SjzException.GameNotForeground) {
+                    return abortedForeground(actions, foreground)
+                }
                 logger.i(
                     TAG,
                     "恢复尝试 $attempt: recovered=$recovered, page=${observation.page}",
@@ -126,8 +170,10 @@ class HarvestFlow(
 
                 // 已完成 → 收菜；轮巡模式下即使状态不是 DONE（OCR 漏字、
                 // 角标漏检）也点进去看一眼。制造中的部门一定没有可收物品，
-                // 轮巡跳过，避免无意义的页面往返。
-                val sweepCollect = sweep && status.state != DeptState.CRAFTING
+                // 轮巡跳过；明确 DONE 不算轮巡，收取失败必须进入冷却避免 1s 死循环。
+                val sweepCollect = sweep &&
+                    status.state != DeptState.DONE &&
+                    status.state != DeptState.CRAFTING
                 if (status.state == DeptState.DONE || sweepCollect) {
                     record(
                         ActionKind.COLLECT,
@@ -191,17 +237,19 @@ class HarvestFlow(
                     }
 
                     failedUntilMs.remove(dept)
-                    // 只有成功才消费计划。
+                    // 只有成功才消费计划；无限计划（count == -1）不落盘，避免覆盖用户在计划页的新修改。
                     if (safety.dryRun) {
                         logger.i(TAG, "[dry-run] 补产成功，但不消费计划 ${entry.item}")
                     } else {
                         plan.consume(dept, entry)
-                        try {
-                            plan.persist()
-                        } catch (cancelled: CancellationException) {
-                            throw cancelled
-                        } catch (error: Exception) {
-                            logger.e(TAG, "计划持久化失败（内存已扣减）", error)
+                        if (entry.count > 0) {
+                            try {
+                                plan.persist()
+                            } catch (cancelled: CancellationException) {
+                                throw cancelled
+                            } catch (error: Exception) {
+                                logger.e(TAG, "计划持久化失败（内存已扣减）", error)
+                            }
                         }
                     }
 
@@ -228,9 +276,25 @@ class HarvestFlow(
             } catch (serviceError: SjzException.AccessibilityServiceUnavailable) {
                 return stoppedResult(serviceError.message ?: "无障碍服务不可用")
             } catch (error: Exception) {
-                // 业务层未知异常：记录后继续下一个部门，避免整轮卡死。
+                // 业务层未知异常：记录、冷却并恢复总览后再处理下一个部门，防止滞留在上一个部门页串操作。
                 logger.e(TAG, "处理 ${dept.label} 时发生异常", error)
                 markFailed(dept)
+                val refreshed = try {
+                    refreshDashboard { record(ActionKind.BACK, "异常后恢复总览") }
+                } catch (cancelled: CancellationException) {
+                    throw cancelled
+                } catch (foreground: SjzException.GameNotForeground) {
+                    return abortedForeground(actions, foreground)
+                } catch (limit: SjzException.SafetyLimitReached) {
+                    throw limit
+                } catch (recoverError: Exception) {
+                    logger.e(TAG, "异常后恢复总览失败", recoverError)
+                    null
+                }
+                if (refreshed == null) {
+                    return stoppedResult("处理 ${dept.label} 异常后无法恢复总览")
+                }
+                observation = refreshed
             }
         }
 
@@ -239,6 +303,16 @@ class HarvestFlow(
             observer.observe()
         } catch (cancelled: CancellationException) {
             throw cancelled
+        } catch (foreground: SjzException.GameNotForeground) {
+            return abortedForeground(actions, foreground)
+        } catch (pageError: SjzException.PageNotRecognized) {
+            return stoppedResult(pageError.message ?: "页面未识别")
+        } catch (captureError: SjzException.CaptureFailed) {
+            return stoppedResult(captureError.message ?: "截屏失败")
+        } catch (inputError: SjzException.InputUnavailable) {
+            return stoppedResult(inputError.message ?: "输入不可用")
+        } catch (serviceError: SjzException.AccessibilityServiceUnavailable) {
+            return stoppedResult(serviceError.message ?: "无障碍服务不可用")
         } catch (error: Exception) {
             logger.e(TAG, "周期结束观察失败，沿用周期内最后一次观察", error)
             observation
@@ -267,7 +341,7 @@ class HarvestFlow(
             plan = plan,
             bufferSec = timing.cycleBufferSec,
         )
-        // 若本轮立即唤醒的唯一原因是被冷却的部门，则等到冷却结束再试。
+        // 若本轮立即唤醒的唯一原因是被冷却的部门，则等到冷却结束或更早完成的制造中部门。
         if (nextWake == 0L) {
             val nowMs = System.currentTimeMillis()
             val hasActionable = finalObservation.statuses.values.any { status ->
@@ -279,12 +353,37 @@ class HarvestFlow(
                 }
             }
             if (!hasActionable) {
-                val minRemainingSec = failedUntilMs.values
-                    .filter { it > nowMs }
+                val blockedActionableCooldownSec = finalObservation.statuses.values
+                    .filter { status ->
+                        when (status.state) {
+                            DeptState.DONE -> true
+                            DeptState.IDLE -> plan.next(status.dept) != null
+                            else -> false
+                        }
+                    }
+                    .mapNotNull { status ->
+                        val until = failedUntilMs[status.dept] ?: 0L
+                        if (until > nowMs) (until - nowMs + 999) / 1000 else null
+                    }
                     .minOrNull()
-                    ?.let { (it - nowMs + 999) / 1000 }
-                if (minRemainingSec != null) {
-                    nextWake = maxOf(nextWake, minRemainingSec)
+                val unblockedStatuses = finalObservation.statuses.filterKeys { dept ->
+                    (failedUntilMs[dept] ?: 0L) <= nowMs
+                }
+                val hasUnblockedCrafting = unblockedStatuses.values.any {
+                    it.state == DeptState.CRAFTING
+                }
+                val unblockedCraftingWakeSec = if (hasUnblockedCrafting) {
+                    Scheduler.nextWakeSec(unblockedStatuses, plan, timing.cycleBufferSec)
+                        .takeIf { it > 0L }
+                } else {
+                    null
+                }
+                val candidate = listOfNotNull(
+                    blockedActionableCooldownSec,
+                    unblockedCraftingWakeSec,
+                ).minOrNull()
+                if (candidate != null) {
+                    nextWake = maxOf(nextWake, candidate)
                 }
             }
         }

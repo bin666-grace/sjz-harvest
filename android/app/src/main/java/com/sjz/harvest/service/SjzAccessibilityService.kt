@@ -119,12 +119,23 @@ class SjzAccessibilityService : AccessibilityService() {
         // 系统要求实现；本服务不响应中断事件。
     }
 
+    override fun onUnbind(intent: Intent?): Boolean {
+        connected = false
+        lastForegroundPackage = null
+        lastForegroundPackageAtMs = 0L
+        _instance.compareAndSet(this, null)
+        LogBus.i(TAG, "无障碍服务已解绑")
+        return super.onUnbind(intent)
+    }
+
     override fun onDestroy() {
         connected = false
         lastForegroundPackage = null
         lastForegroundPackageAtMs = 0L
         _instance.compareAndSet(this, null)
-        screenshotExecutor.shutdownNow()
+        mainHandler.removeCallbacksAndMessages(null)
+        // 用 shutdown() 让已在途的系统截图回调平滑结束并释放 HardwareBuffer，避免 RejectedExecutionException。
+        screenshotExecutor.shutdown()
         LogBus.i(TAG, "无障碍服务已断开")
         super.onDestroy()
     }
@@ -180,7 +191,9 @@ class SjzAccessibilityService : AccessibilityService() {
                     val bitmap = software
                         ?: throw SjzException.CaptureFailed("截屏位图为空")
                     if (cont.isActive) {
-                        cont.resume(bitmap)
+                        cont.resume(bitmap) { _, value, _ ->
+                            if (!value.isRecycled) value.recycle()
+                        }
                     } else if (!bitmap.isRecycled) {
                         bitmap.recycle()
                     }

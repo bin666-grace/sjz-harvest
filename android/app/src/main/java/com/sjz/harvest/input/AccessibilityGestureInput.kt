@@ -5,6 +5,8 @@ import com.sjz.harvest.core.logging.AppLogger
 import com.sjz.harvest.core.model.PointI
 import com.sjz.harvest.core.model.SjzException
 import com.sjz.harvest.service.SjzAccessibilityService
+import kotlin.random.Random
+import kotlinx.coroutines.delay
 
 /**
  * 无障碍手势输入后端。真正的手势派发在主线程由 SjzAccessibilityService 完成，
@@ -25,9 +27,13 @@ class AccessibilityGestureInput(
     override suspend fun tap(point: PointI) {
         val service = requireService()
         val bounds = currentBounds(service)
-        val target = clamp(point, bounds)
+        val jitter = config.jitterPx.coerceIn(0, MAX_JITTER_PX)
+        val jx = if (jitter > 0) Random.nextInt(-jitter, jitter + 1) else 0
+        val jy = if (jitter > 0) Random.nextInt(-jitter, jitter + 1) else 0
+        val target = clamp(point.offset(jx, jy), bounds)
         service.tapWithHold(target, config.tapHoldMs.coerceIn(1L, 2_000L))
         logger.d(TAG, "tap (${target.x}, ${target.y}) bounds=${bounds.first}x${bounds.second}")
+        applyActionDelay()
     }
 
     override suspend fun swipe(from: PointI, to: PointI, durationMs: Long) {
@@ -35,19 +41,22 @@ class AccessibilityGestureInput(
         val bounds = currentBounds(service)
         val start = clamp(from, bounds)
         val end = clamp(to, bounds)
-        val duration = if (durationMs > 0) durationMs else config.swipeDurationMs
+        val duration = (if (durationMs > 0) durationMs else config.swipeDurationMs)
+            .coerceAtLeast(1L)
         service.swipe(start, end, duration)
         logger.d(
             TAG,
             "swipe (${start.x}, ${start.y}) -> (${end.x}, ${end.y}) ${duration}ms " +
                 "bounds=${bounds.first}x${bounds.second}",
         )
+        applyActionDelay()
     }
 
     override suspend fun back() {
         val service = requireService()
         service.back()
         logger.d(TAG, "back")
+        applyActionDelay()
     }
 
     override fun isAvailable(): Boolean = serviceProvider() != null
@@ -65,12 +74,19 @@ class AccessibilityGestureInput(
         if (expected != null) {
             val foreground = service.foregroundPackage()
             if (foreground != expected) {
-                throw SjzException.InputUnavailable(
-                    "前台不是目标游戏（当前：${foreground ?: "未知"}），已阻止输入",
-                )
+                // 抛 GameNotForeground（而非 InputUnavailable），让编排层挂起等待回前台而不是永久终止会话。
+                throw SjzException.GameNotForeground(foreground)
             }
         }
         return service
+    }
+
+    private suspend fun applyActionDelay() {
+        val minMs = config.actionDelayMinMs.coerceAtLeast(0L)
+        val maxMs = config.actionDelayMaxMs.coerceAtLeast(minMs)
+        if (maxMs <= 0L) return
+        val waitMs = if (minMs == maxMs) minMs else Random.nextLong(minMs, maxMs + 1L)
+        if (waitMs > 0L) delay(waitMs)
     }
 
     /**
@@ -97,5 +113,6 @@ class AccessibilityGestureInput(
 
     companion object {
         private const val TAG = "A11yInput"
+        private const val MAX_JITTER_PX = 100
     }
 }
